@@ -35,6 +35,7 @@ almost no bytes while being averaged in (M-040).
 
 ## Index
 
+- [M-078](#m-078-the-key-row-was-read-eight-times-and-the-chunk-count-that-was-right-stopped-being-right) The key row was read eight times
 - [M-077](#m-077-the-loop-was-in-the-deliberation-not-the-sampler) The loop was in the deliberation, not the sampler
 - [M-076](#m-076-after-the-matrix-kernel-the-tower-is-not-the-cost-any-more) After the matrix kernel the tower is not the cost any more
 - [M-075](#m-075-matrix-instructions-halve-the-vision-towers-and-gemma-outgrows-qwen) Matrix instructions halve the vision towers, and Gemma outgrows Qwen
@@ -110,6 +111,91 @@ almost no bytes while being averaged in (M-040).
 - [M-025](#m-025-speculative-decoding-attacking-arithmetic-intensity) Speculative decoding: attacking arithmetic intensity
 - [M-026](#m-026-q8-on-the-dense-weights-the-per-position-gate-passes-the-decision-does-not) Q8 on the dense weights: the per-position gate passes, the decision does not
 - [M-027](#m-027-q8-on-the-dense-weights-built-measured-removed) Q8 on the dense weights: built, measured, removed
+
+---
+
+## M-078, The key row was read eight times, and the chunk count that was right stopped being right
+**2026-08-22, M4, 24 GiB, Qwen 3.6 35B-A3B Q4**
+
+Qwen puts sixteen query heads over two key/value heads, so eight query heads share every row of
+the cache. The decode kernel launched one threadgroup a query head, and each of those eight read
+the same bytes for itself.
+
+At 21,504 keys the split kernel delivered **8.4 GB/s of useful bytes** while the machine measured
+**100 GB/s** in the same run. Multiply the useful figure by the eight-fold duplication and it is
+moving about 67, so this was not a kernel that needed to be cleverer. It was a kernel reading the
+same thing eight times.
+
+### Reading a row once for four heads
+
+The grid is now over groups of query heads that share a row. One threadgroup loads a key, uses it
+for four dot products, loads the matching value, and accumulates it into four running sums. Four
+rather than eight is a register budget: a lane already carries `headDim / 32` accumulators a head,
+which is 8 at Qwen's 256-wide heads, so four heads cost 32 floats and eight would cost 64. Gemma's
+512-wide global heads would cost 128, which is why the ungrouped kernel still exists and the
+grouped one is used only where the group divides both the head count and the grouped-query ratio.
+A group straddling two key/value heads would read one row for four queries that do not share it,
+which is not slower, it is wrong.
+
+The arithmetic per head is unchanged, online softmax and correction included, and the partials go
+into the slots the merge already reads. `groupedMatchesUngrouped` compares the two kernels on the
+same input at three shapes and both against the CPU reference, so they cannot have drifted
+together.
+
+### The result, and the parameter it moved
+
+| | µs at 21,504 keys | useful GB/s |
+| --- | ---: | ---: |
+| one row a head | 5,272 | 8.4 |
+| a row for four heads | 3,982 | 11.1 |
+
+A 24 % cut, well short of the fourfold traffic reduction, because the kernel stops being
+bandwidth-bound. The chunk sweep says what binds instead:
+
+| chunks | 2 | 4 | 8 | 16 | 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| before | **5,038** | 5,045 | 5,223 | 6,069 | 6,359 |
+| after | 7,099 | 3,948 | 3,849 | 3,172 | **2,825** |
+
+**The optimum moved from two chunks to thirty-two, in the opposite direction.** Grouping cuts the
+threadgroup count fourfold along with the traffic, so the machine goes from short of bandwidth to
+short of work. M-068 measured the floor at 8 against the kernel that read a row a head, and that
+number had been sitting in the code as settled ever since. Shipping the new kernel with the old
+rule would have looked like a 24 % win, been recorded as one, and left a third of the improvement
+in place with a real measurement beside it saying the work was done.
+
+Against the best configuration of each, 2,825 µs against 5,038, the kernel is **1.78 times
+faster**. The sweep is still rising at 32, which is the cap the partial buffers allow, so 32 is a
+floor on the right answer rather than the answer.
+
+### End to end, which is the number a user feels
+
+One 21,000-token prefill, six alternating pairs, the split enabled in both arms so this isolates
+grouping rather than measuring it together with the split:
+
+| | tok/s |
+| --- | ---: |
+| one row a head | 8.13 |
+| a row for four heads | 10.17 |
+| | **+25.0 %** |
+
+Attention is roughly a third of Qwen's token at that length (M-067), and a 1.78-fold kernel
+improvement on a third of the work arriving as 25 % of the token is about what that implies. The
+per-round spread was 6.8 % to 48.3 %, which is this machine, and the median is what the harness
+reports for that reason.
+
+### Three instruments that had drifted
+
+Recorded together because the pattern matters more than any one of them. Each was written to
+answer one question and reused for the next without re-reading its own assumptions.
+
+- `hydra search` priced the untrimmed URL and title after the block had begun trimming them,
+  reporting a cost the model never paid.
+- `bench-attention` compares two kernels and there are now three, so with grouping on, one of its
+  column headings named a kernel that was not running.
+- `bench-long-decode` was hard-wired to the split, which was the right question until a second
+  change landed on the same kernel. It now takes the arm as an argument, and its summary lines are
+  labelled from that arm rather than from the comparison it used to make.
 
 ---
 

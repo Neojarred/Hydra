@@ -20,10 +20,40 @@ import Metal
 /// is far below the difference being measured and is shared by both arms anyway.
 enum BenchLongDecode {
 
+    /// Which change the two arms compare.
+    ///
+    /// The split shipped in 0.5.0 and is no longer the question. Once a second change lands on
+    /// the same kernel, a benchmark hard-wired to the first one measures a decision nobody is
+    /// still making, and prints a real number about it.
+    enum Arm: String {
+        /// One threadgroup a head, against keys split across threadgroups.
+        case split
+        /// A key row read once a head, against once for every four that share it.
+        case grouping
+
+        var label: (String, String) {
+            switch self {
+            case .split: return ("one head/group", "split")
+            case .grouping: return ("one row a head", "grouped")
+            }
+        }
+
+        func apply(_ enabled: Bool) {
+            switch self {
+            case .split: ForwardEncoder.splitAttentionEnabled = enabled
+            case .grouping:
+                // The split stays on in both arms: grouping is a change *to* the split kernel,
+                // and turning both off would measure the two together and call it one.
+                ForwardEncoder.splitAttentionEnabled = true
+                ForwardEncoder.groupedAttentionEnabled = enabled
+            }
+        }
+    }
+
     static func run(
         model: any ModelDescriptor, root: URL, contextTokens: Int,
         rounds: Int = 6, tokensPerSample: Int = 4, slotsPerLayer: Int? = nil,
-        contextLength: Int = 32768
+        contextLength: Int = 32768, comparing: Arm = .grouping
     ) throws {
         let context = try MetalContext()
         let profile = context.hardwareProfile(memoryBandwidth: 94e9, diskBandwidth: 5.5e9)
@@ -66,21 +96,23 @@ enum BenchLongDecode {
 
         // Untimed, so neither arm pays for the first token after the prefill.
         for enabled in [false, true] {
-            ForwardEncoder.splitAttentionEnabled = enabled
+            comparing.apply(enabled)
             _ = try decode(tokensPerSample)
         }
 
         var singleRates: [Double] = []
         var splitRates: [Double] = []
-        print("  round   position   one head/group      split      change")
+        print(String(format: "  round   position   %14s   %10s      change",
+                     (comparing.label.0 as NSString).utf8String!,
+                     (comparing.label.1 as NSString).utf8String!))
         for round in 0..<rounds {
             var line = ""
             for enabled in (round % 2 == 0 ? [false, true] : [true, false]) {
-                ForwardEncoder.splitAttentionEnabled = enabled
+                comparing.apply(enabled)
                 let rate = try decode(tokensPerSample)
                 if enabled { splitRates.append(rate) } else { singleRates.append(rate) }
             }
-            ForwardEncoder.splitAttentionEnabled = true
+            comparing.apply(true)
             let single = singleRates.last ?? 0
             let split = splitRates.last ?? 0
             line = String(
@@ -97,13 +129,17 @@ enum BenchLongDecode {
         }
         let single = median(singleRates)
         let split = median(splitRates)
+        // Labelled from the arm, not hard-wired. The table above already was; these two lines
+        // were not, so a grouping run printed its numbers under the split's names.
         print(String(
             format: """
 
-                  median  one threadgroup a head  %.2f tok/s
-                          keys split across eight %.2f tok/s
+                  median  %-24s%.2f tok/s
+                          %-24s%.2f tok/s
                           change                  %+.1f %%
                 """,
-            single, split, (split - single) / max(single, 1e-9) * 100))
+            (comparing.label.0 as NSString).utf8String!, single,
+            (comparing.label.1 as NSString).utf8String!, split,
+            (split - single) / max(single, 1e-9) * 100))
     }
 }

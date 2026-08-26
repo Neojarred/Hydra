@@ -450,3 +450,180 @@ kernel void attention_decode_merge(
         out[head * headDim + i] = sum * inverse;
     }
 }
+
+/// How many query heads one threadgroup serves at once.
+///
+/// Four, and the number is a register budget rather than a preference. A lane already carries
+/// `headDim / 32` accumulator floats for one head, which is 8 at Qwen's 256-wide heads, so four
+/// heads cost 32. Eight would cost 64 and Gemma's 512-wide global heads would cost 128, which
+/// is why this kernel is used only where it fits and the ungrouped one still exists.
+constant constexpr uint kAttentionGroup = 4u;
+/// Grouping is offered only up to this width, so the threadgroup arrays below stay small.
+constant constexpr uint kGroupedHeadDim = 256u;
+
+/// Decode attention with the key/value row read **once** for several query heads.
+///
+/// The kernel this replaces reads the same bytes once a query head. Qwen puts sixteen query
+/// heads over two key/value heads, so seven eighths of everything it moved was a re-read of a
+/// row another threadgroup had already fetched. Measured at 21,504 keys it delivered 8.4 GB/s
+/// of useful bytes while moving about 67 on a machine that reads 100, which is not a kernel
+/// that needs to be cleverer, it is a kernel reading the same thing eight times.
+///
+/// So the grid is over **groups of query heads that share a row** rather than over query heads.
+/// One threadgroup loads a key, uses it for four dot products, loads the matching value, and
+/// accumulates it into four running sums. The arithmetic per head is unchanged, including the
+/// online softmax and its correction, and the partials are written into the same slots the
+/// merge already reads, so nothing downstream knows the difference.
+///
+/// Fewer threadgroups is not the loss it looks like. The chunk sweep in `bench-attention` shows
+/// long context preferring two chunks to thirty-two, so past a few thousand keys the machine is
+/// bandwidth-bound rather than short of work, and trading threadgroups for traffic is the right
+/// direction.
+kernel void attention_decode_grouped(
+    device const float  *q          [[buffer(0)]],
+    device const half   *kCache     [[buffer(1)]],
+    device const half   *vCache     [[buffer(2)]],
+    device const ushort *sinks      [[buffer(3)]],
+    device float        *partialMax [[buffer(4)]],  // [qHeads][chunks]
+    device float        *partialDen [[buffer(5)]],
+    device float        *partialOut [[buffer(6)]],  // [qHeads][chunks][headDim]
+    constant uint4      &dims       [[buffer(7)]],  // (qHeads, kvHeads, headDim, keyCount)
+    constant uint4      &span       [[buffer(8)]],  // (ringSize, startPosition, chunks, _)
+    constant float      &smScale    [[buffer(9)]],
+    uint2 grid      [[threadgroup_position_in_grid]],
+    uint  lane      [[thread_index_in_simdgroup]],
+    uint  simd      [[simdgroup_index_in_threadgroup]],
+    uint  simdCount [[simdgroups_per_threadgroup]])
+{
+    const uint qHeads   = dims.x;
+    const uint kvHeads  = dims.y;
+    const uint headDim  = dims.z;
+    const uint keyCount = dims.w;
+    const uint ringSize = span.x;
+    const uint startPosition = span.y;
+    const uint chunks = span.z;
+
+    const uint group = grid.x;
+    const uint chunk = grid.y;
+    const uint headBase = group * kAttentionGroup;
+    if (headBase >= qHeads || chunk >= chunks) { return; }
+
+    // Every head in the group shares one key/value head. The caller guarantees it by dispatching
+    // this kernel only when the group divides the grouped-query ratio.
+    const uint qMult  = qHeads / kvHeads;
+    const uint kvHead = headBase / qMult;
+
+    const uint perChunk = (keyCount + chunks - 1u) / chunks;
+    const uint first = chunk * perChunk;
+    const uint last  = min(first + perChunk, keyCount);
+
+    // The queries live in threadgroup memory rather than registers: each lane reads four of them
+    // for every component of every key, and four full query vectors would not fit alongside the
+    // accumulators.
+    threadgroup float qShared[kAttentionGroup * kGroupedHeadDim];
+    for (uint i = simd * 32u + lane; i < kAttentionGroup * headDim; i += simdCount * 32u) {
+        const uint h = i / headDim;
+        const uint c = i % headDim;
+        qShared[h * headDim + c] = q[(headBase + h) * headDim + c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint maxSlice = kGroupedHeadDim / 32u;
+    float accumulator[kAttentionGroup][maxSlice];
+    float runningMax[kAttentionGroup];
+    float denominator[kAttentionGroup];
+    for (uint h = 0; h < kAttentionGroup; ++h) {
+        runningMax[h] = bf16_to_float(sinks[headBase + h]);
+        // The sink counts once, not once a simdgroup, and only the first chunk owns it.
+        denominator[h] = (chunk == 0u && simd == 0u) ? 1.0f : 0.0f;
+        for (uint s = 0; s < maxSlice; ++s) { accumulator[h][s] = 0.0f; }
+    }
+    const uint slice = (headDim + 31u) / 32u;
+
+    for (uint key = first + simd; key < last; key += simdCount) {
+        const uint position = startPosition + key;
+        const uint physical = ringSize > 0u ? (position % ringSize) : position;
+        const uint kBase = (physical * kvHeads + kvHead) * headDim;
+
+        // One pass over the key row, four dot products from it.
+        float partial[kAttentionGroup];
+        for (uint h = 0; h < kAttentionGroup; ++h) { partial[h] = 0.0f; }
+        for (uint i = lane; i < headDim; i += 32u) {
+            const float k = float(kCache[kBase + i]);
+            for (uint h = 0; h < kAttentionGroup; ++h) {
+                partial[h] += qShared[h * headDim + i] * k;
+            }
+        }
+
+        float weight[kAttentionGroup];
+        for (uint h = 0; h < kAttentionGroup; ++h) {
+            const float logit = simd_sum(partial[h]) * smScale;
+            const float newMax = max(runningMax[h], logit);
+            const float correction = exp(runningMax[h] - newMax);
+            weight[h] = exp(logit - newMax);
+            denominator[h] = denominator[h] * correction + weight[h];
+            runningMax[h] = newMax;
+            for (uint s = 0; s < slice; ++s) { accumulator[h][s] *= correction; }
+        }
+
+        // One pass over the value row, four accumulations from it.
+        for (uint s = 0; s < slice; ++s) {
+            const uint i = lane + s * 32u;
+            if (i < headDim) {
+                const float v = float(vCache[kBase + i]);
+                for (uint h = 0; h < kAttentionGroup; ++h) {
+                    accumulator[h][s] += weight[h] * v;
+                }
+            }
+        }
+    }
+
+    // The merge across this threadgroup's simdgroups, once a head, exactly as the ungrouped
+    // kernel does it.
+    threadgroup float sharedMax[kAttentionGroup][32];
+    threadgroup float sharedDen[kAttentionGroup][32];
+    threadgroup float sharedOut[kAttentionGroup * kGroupedHeadDim];
+
+    for (uint i = simd * 32u + lane; i < kAttentionGroup * headDim; i += simdCount * 32u) {
+        sharedOut[i] = 0.0f;
+    }
+    for (uint h = 0; h < kAttentionGroup; ++h) {
+        if (lane == 0u) { sharedMax[h][simd] = runningMax[h]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float groupMax[kAttentionGroup];
+    for (uint h = 0; h < kAttentionGroup; ++h) {
+        groupMax[h] = sharedMax[h][0];
+        for (uint s = 1; s < simdCount; ++s) { groupMax[h] = max(groupMax[h], sharedMax[h][s]); }
+        const float rescale = exp(runningMax[h] - groupMax[h]);
+        if (lane == 0u) { sharedDen[h][simd] = denominator[h] * rescale; }
+        for (uint s = 0; s < slice; ++s) { accumulator[h][s] *= rescale; }
+    }
+
+    for (uint s = 0; s < simdCount; ++s) {
+        if (s == simd) {
+            for (uint h = 0; h < kAttentionGroup; ++h) {
+                for (uint k = 0; k < slice; ++k) {
+                    const uint i = lane + k * 32u;
+                    if (i < headDim) { sharedOut[h * headDim + i] += accumulator[h][k]; }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint h = 0; h < kAttentionGroup; ++h) {
+        const uint slot = (headBase + h) * chunks + chunk;
+        if (simd == 0u && lane == 0u) {
+            float total = 0.0f;
+            for (uint s = 0; s < simdCount; ++s) { total += sharedDen[h][s]; }
+            partialMax[slot] = groupMax[h];
+            partialDen[slot] = total;
+        }
+        // Unnormalized, as the merge expects.
+        for (uint i = simd * 32u + lane; i < headDim; i += simdCount * 32u) {
+            partialOut[(ulong)slot * headDim + i] = sharedOut[h * headDim + i];
+        }
+    }
+}

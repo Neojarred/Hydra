@@ -570,8 +570,10 @@ do {
             model: longModel,
             root: try defaultModelDirectory().appending(path: "\(longSlug).hydra"),
             contextTokens: args.count > 2 ? (Int(args[2]) ?? 21000) : 21000,
-            rounds: args.count > 3 ? (Int(args[3]) ?? 6) : 6,
-            tokensPerSample: args.count > 4 ? (Int(args[4]) ?? 4) : 4)
+            rounds: args.count > 4 ? (Int(args[4]) ?? 6) : 6,
+            tokensPerSample: args.count > 5 ? (Int(args[5]) ?? 4) : 4,
+            comparing: BenchLongDecode.Arm(rawValue: args.count > 3 ? args[3] : "grouping")
+                ?? .grouping)
 
     case "bench-delta":
         let which = args.count > 1 ? args[1] : "qwen-q4"
@@ -687,7 +689,7 @@ do {
               bench-cold [qwen-q4|qwen-q8] the same four ways, on verified cold files
               bench-delta [qwen-q4|qwen-q8] the recurrence alone, at prefill's shape
               bench-attention [q kv dim] decode attention, split against unsplit, interleaved
-              bench-long-decode [model] [ctx]  the same, end to end, over one long prefill
+              bench-long-decode [model] [ctx] [split|grouping]  the same, end to end
               generate [20b|120b] [n] [slots]  complete forward pass, throughput and footprint
               chat [model] <text> [options]
                   --tokens N --slots N --context N --prefill-chunk N

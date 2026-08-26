@@ -131,9 +131,16 @@ them, however long the conversation was. Splitting the keys across threadgroups 
 against its own control alternating over one shared context (M-068). Qwen's decay between 1.4k and
 21k goes from 56 % to 41 % on the same pair of runs.
 
-What remains is not the launch shape: eight query heads share each key/value head and every one of
-them reads those bytes separately, so seven eighths of what the kernel moves is a re-read. Fixing
-that is the next thing worth doing to long-context speed.
+What remained was not the launch shape. Eight query heads share each key/value head, and every one
+of them read those bytes for itself, so seven eighths of what the kernel moved was a re-read: 8.4
+GB/s of useful bytes on a machine that reads 100. One threadgroup now loads a key row once and
+uses it for four query heads, which is **+25 %** on Qwen's decode at 21k tokens, end to end
+(M-078).
+
+Grouping also moved a parameter that had been settled since M-068. Fewer threadgroups means the
+machine is short of work rather than short of bandwidth, so the best number of key chunks went
+from two to thirty-two, in the opposite direction, and the old default would have left a third of
+the win in place.
 
 The one thing the recurrence gives up is that it cannot be rewound to an arbitrary point, so
 Hydra checkpoints the state at each turn boundary and a follow-up question resumes from there.

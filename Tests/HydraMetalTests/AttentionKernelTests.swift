@@ -426,6 +426,74 @@ extension AttentionKernelTests {
         }
     }
 
+    /// Reading a key row once for four query heads must not change a single number.
+    ///
+    /// The grouped kernel exists because Qwen puts sixteen query heads over two key/value heads,
+    /// so seven eighths of what the old kernel moved was a row another threadgroup had already
+    /// fetched. Measured at 21,504 keys it delivered 8.4 GB/s of useful bytes while moving about
+    /// 67 on a machine that reads 100.
+    ///
+    /// Reordering work is exactly the kind of change that is right on average and wrong in the
+    /// last digit, so this compares the two kernels against each other on the same input rather
+    /// than each against a tolerance. The online softmax accumulates in the same order in both,
+    /// so they agree closely; the bound here is the same one the reference tests use.
+    @Test("Grouping query heads changes nothing but the traffic",
+        arguments: [(16, 2, 128), (16, 2, 256), (8, 2, 64)])
+    func groupedMatchesUngrouped(shape: (Int, Int, Int)) throws {
+        let kernels = AttentionKernels(context: try MetalContext())
+        let (qHeads, kvHeads, headDim) = shape
+        let keyCount = 3000
+        let smScale: Float = 0.125
+
+        // The shape must actually reach the kernel under test. Two thirds of the shipped shapes
+        // do not, and a test that silently exercises the fallback would pass for ever.
+        #expect(qHeads % ForwardEncoder.attentionHeadGroup == 0)
+        #expect((qHeads / kvHeads) % ForwardEncoder.attentionHeadGroup == 0)
+        #expect(headDim <= ForwardEncoder.groupedAttentionMaxHeadDim)
+        #expect(ForwardEncoder.attentionChunks(keyCount: keyCount) != nil)
+
+        let query = Self.deterministic(qHeads * headDim, seed: 111)
+        let k = Self.deterministic(keyCount * kvHeads * headDim, seed: 112)
+        let v = Self.deterministic(keyCount * kvHeads * headDim, seed: 113)
+        let sinks = (0..<qHeads).map { Float($0 % 5) * 0.25 }
+
+        func run(grouped: Bool) throws -> [Float] {
+            ForwardEncoder.groupedAttentionEnabled = grouped
+            defer { ForwardEncoder.groupedAttentionEnabled = true }
+            return try kernels.attentionDecodeEncoded(
+                query: query, kCache: k.map(Float16.init), vCache: v.map(Float16.init),
+                sinks: sinks, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                keyCount: keyCount, smScale: smScale)
+        }
+
+        let ungrouped = try run(grouped: false)
+        let grouped = try run(grouped: true)
+        #expect(grouped.allSatisfy { $0.isFinite })
+        #expect(Self.deviation(grouped, ungrouped.map(Double.init)) < 1e-4,
+                "grouping moved the answer at \(qHeads)x\(kvHeads)x\(headDim)")
+
+        // And both still agree with the reference, so neither drifted together.
+        for head in [0, qHeads / 2, qHeads - 1] {
+            let expected = Self.referenceAttention(
+                query: query, k: k, v: v, sink: sinks[head], head: head,
+                qHeads: qHeads, kvHeads: kvHeads, headDim: headDim,
+                keyCount: keyCount, smScale: smScale)
+            let actual = Array(grouped[(head * headDim)..<((head + 1) * headDim)])
+            #expect(Self.deviation(actual, expected) < 1e-4, "head \(head)")
+        }
+    }
+
+    @Test("A shape the group does not divide falls back rather than reading the wrong row")
+    func groupingIsRefusedWhereItWouldBeWrong() {
+        // A group straddling two key/value heads would read one row for four queries that do not
+        // share it, which is not slower, it is wrong. Gemma's sliding layers put sixteen query
+        // heads over eight key/value heads, a ratio of two, and its global layers are 512 wide.
+        let group = ForwardEncoder.attentionHeadGroup
+        #expect((16 / 8) % group != 0, "Gemma's sliding ratio must not qualify")
+        #expect(512 > ForwardEncoder.groupedAttentionMaxHeadDim, "nor its global width")
+        #expect((16 / 2) % group == 0, "Qwen's ratio must qualify")
+    }
+
     /// Every key count around a chunk boundary, where the last chunk is the ragged one.
     ///
     /// Chunks are `ceil(keyCount / chunks)` keys wide, so the last one gets a short slice

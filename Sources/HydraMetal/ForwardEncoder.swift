@@ -1034,7 +1034,22 @@ public struct ForwardEncoder: Sendable {
     /// The floor of 128 keys a chunk is what keeps a chunk's eight simdgroups fed, and the 512
     /// entry threshold is simply the shortest history measured: below it the kernel costs tens
     /// of microseconds and nothing is at stake either way.
-    public static func attentionChunks(keyCount: Int) -> Int? {
+    /// Whether a shape reaches the grouped kernel.
+    ///
+    /// The group must divide the head count and the grouped-query ratio, or a group would
+    /// straddle two key/value heads and read the wrong row for half its queries. The width bound
+    /// is registers: a lane carries `headDim / 32` accumulators a head.
+    public static func groupsQueryHeads(qHeads: Int, kvHeads: Int, headDim: Int) -> Bool {
+        groupedAttentionEnabled
+            && headDim <= groupedAttentionMaxHeadDim
+            && qHeads % attentionHeadGroup == 0
+            && kvHeads > 0
+            && (qHeads / kvHeads) % attentionHeadGroup == 0
+    }
+
+    public static func attentionChunks(
+        keyCount: Int, qHeads: Int = 0, kvHeads: Int = 0, headDim: Int = 0
+    ) -> Int? {
         guard splitAttentionEnabled else { return nil }
         if let forced = attentionChunkOverride {
             let perChunk = (keyCount + forced - 1) / forced
@@ -1044,11 +1059,39 @@ public struct ForwardEncoder: Sendable {
             return forced
         }
         guard keyCount >= 512 else { return nil }
-        return min(preferredAttentionChunks, keyCount / 128)
+        // Grouping changed which parameter binds, so it changed this one too.
+        //
+        // M-068 swept the chunk count against the kernel that ran one query head a threadgroup
+        // and found a broad floor at 8. Reading a key row once for four heads cuts the
+        // threadgroups fourfold and the traffic with them, and the machine stops being short of
+        // bandwidth and starts being short of work: at 21,504 keys the old kernel preferred 2
+        // chunks and the grouped one prefers 32, which is 2,825 µs against 3,849 at the old
+        // default. Shipping the new kernel with the old rule would have left a third of the win
+        // on the floor and nothing would have said so.
+        let preferred = groupsQueryHeads(qHeads: qHeads, kvHeads: kvHeads, headDim: headDim)
+            ? preferredGroupedAttentionChunks : preferredAttentionChunks
+        return min(preferred, keyCount / 128)
     }
 
     /// The broad optimum M-068 measured, on Qwen's, Gemma's and GPT-OSS's attention shapes.
     public static let preferredAttentionChunks = 8
+
+    /// The optimum for the grouped kernel, which is the cap the partial buffers allow.
+    ///
+    /// The sweep is still rising at 32, so this is a floor on the right answer rather than the
+    /// answer. Going higher means sizing `maxAttentionChunks` higher first.
+    public static let preferredGroupedAttentionChunks = 32
+
+    /// Query heads served by one threadgroup, so a key row is read once for all of them.
+    ///
+    /// Must divide both the head count and the grouped-query ratio, or a group would straddle
+    /// two key/value heads and read the wrong row for half its queries.
+    public static let attentionHeadGroup = 4
+    /// Grouping is offered only up to this head width, to bound the accumulators a lane holds.
+    public static let groupedAttentionMaxHeadDim = 256
+    /// For paired measurement, the way `HYDRA_NO_SPLIT_ATTENTION` works for the split.
+    public nonisolated(unsafe) static var groupedAttentionEnabled =
+        ProcessInfo.processInfo.environment["HYDRA_NO_GROUPED_ATTENTION"] == nil
 
     /// The chunk count the partial buffers are sized for. Larger than the rule ever asks for,
     /// because `attentionChunkOverride` sweeps past it and the buffers must survive the sweep.
@@ -1081,8 +1124,15 @@ public struct ForwardEncoder: Sendable {
             UInt32(ringSize), UInt32(startPosition), UInt32(chunks), 0)
         var scale = smScale
 
-        let pipeline = try context.pipeline("attention_decode_split")
-        Self.dispatchCounter.record("attention_decode_split", threadgroups: slots)
+        // The grouped kernel when the shape allows it, which is a register budget rather than a
+        // preference: it carries `kAttentionGroup` accumulators a lane, so a wide head or a
+        // grouped-query ratio the group does not divide falls back to one head a threadgroup.
+        let grouped = Self.groupsQueryHeads(qHeads: qHeads, kvHeads: kvHeads, headDim: headDim)
+        let name = grouped ? "attention_decode_grouped" : "attention_decode_split"
+        let launched = grouped ? (qHeads / Self.attentionHeadGroup) * chunks : slots
+
+        let pipeline = try context.pipeline(name)
+        Self.dispatchCounter.record(name, threadgroups: launched)
         let encoder = try context.sharedEncoder(for: commandBuffer)
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(query, offset: queryOffset, index: 0)
@@ -1096,7 +1146,8 @@ public struct ForwardEncoder: Sendable {
         encoder.setBytes(&span, length: MemoryLayout<SIMD4<UInt32>>.size, index: 8)
         encoder.setBytes(&scale, length: 4, index: 9)
         encoder.dispatchThreadgroups(
-            MTLSize(width: qHeads, height: chunks, depth: 1),
+            MTLSize(width: grouped ? qHeads / Self.attentionHeadGroup : qHeads,
+                    height: chunks, depth: 1),
             threadsPerThreadgroup: MTLSize(
                 width: min(Self.attentionThreads, pipeline.maxTotalThreadsPerThreadgroup),
                 height: 1, depth: 1))
@@ -1124,7 +1175,8 @@ public struct ForwardEncoder: Sendable {
         // Long histories go through the split kernel, which fills the machine; short ones stay
         // on the single-threadgroup kernel, where the merge would cost more than the split
         // saves. See `attentionChunks`.
-        if let chunks = Self.attentionChunks(keyCount: keyCount),
+        if let chunks = Self.attentionChunks(
+                keyCount: keyCount, qHeads: qHeads, kvHeads: kvHeads, headDim: headDim),
             let partials = try? splitAttention(
                 query: query, queryOffset: queryOffset,
                 keyCache: keyCache, valueCache: valueCache,
