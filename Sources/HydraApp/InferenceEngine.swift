@@ -476,7 +476,13 @@ public final class InferenceEngine: @unchecked Sendable {
                         offset = end
                     }
                     fed += results
-                } else if searches == false, settings.usesWebSearch {
+                } else if settings.usesWebSearch, !available {
+                    // Only when search was asked for and genuinely cannot run.
+                    //
+                    // This used to fire whenever the split turn did not, which is every turn on
+                    // a model that decides for itself: Gemma searched correctly and the
+                    // interface said "this model cannot search yet" underneath it, on every
+                    // turn. `searches` means "this turn is split", not "this turn can search".
                     onEvent(.searchFailed(
                         webSearch == nil
                             ? "no search key is configured"

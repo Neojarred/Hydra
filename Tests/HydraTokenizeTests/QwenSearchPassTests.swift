@@ -69,6 +69,10 @@ struct QwenSearchPassTests {
         // The failure this exists for: asked to reason first, the model replaced the unfamiliar
         // names in the question with familiar ones and searched for those instead.
         #expect(request.contains("exact names, versions and numbers"))
+        // The multi-turn failure this wording exists for: on turn two the model resolved
+        // "my question above" to the first question and searched for that instead.
+        #expect(request.contains("last"))
+        #expect(request.contains("refers back to something earlier"))
     }
 
     // MARK: - Feeding the results back

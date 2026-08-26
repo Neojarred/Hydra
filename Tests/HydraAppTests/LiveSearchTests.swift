@@ -169,6 +169,126 @@ struct LiveSearchTests {
         #expect(transcript.text.contains("546"), "the answer is in the snippets")
     }
 
+    // MARK: - More than one turn
+
+    /// Runs a whole conversation on one loaded model, returning a transcript a turn.
+    ///
+    /// Every measurement of this feature until now has been a **first** turn: one question, one
+    /// answer, a fresh cache. That is the case least likely to be wrong and the case a user is
+    /// almost never in. The second turn is where the interesting state lives: a cache holding
+    /// search results the next prompt does not replay, a recurrence that can only resume at a
+    /// checkpoint, and a rewind that has to land on one.
+    private func conversation(
+        _ questions: [String], model id: String = "qwen-3-6-35b-a3b-q4",
+        seconds: TimeInterval = 600
+    ) throws -> [Transcript] {
+        let key = try #require(ProcessInfo.processInfo.environment["TAVILY_API_KEY"])
+        let entry = try #require(CatalogEntry.all.first { $0.id == id })
+
+        let engine = InferenceEngine()
+        engine.webSearch = TavilyClient(key: key)
+        let loaded = DispatchSemaphore(value: 0)
+        let loadFailure = Box<String?>(nil)
+        engine.load(entry: entry, contextLength: 8192, slotsPerLayer: nil, progress: { _ in }) {
+            if case .failure(let error) = $0 { loadFailure.value = error.description }
+            loaded.signal()
+        }
+        #expect(loaded.wait(timeout: .now() + 300) == .success)
+        #expect(loadFailure.value == nil, "load failed: \(loadFailure.value ?? "")")
+        defer { engine.unload() }
+
+        var settings = GenerationSettings()
+        settings.searchesWeb = true
+        settings.maximumTokens = 600
+        settings.reasoningEffort = "medium"
+
+        var turns: [ChatTurn] = []
+        var transcripts: [Transcript] = []
+        for question in questions {
+            turns.append(.user(question))
+            let box = Box(Transcript())
+            let done = DispatchSemaphore(value: 0)
+            engine.generate(turns: turns, settings: settings) { event in
+                var t = box.value
+                switch event {
+                case .started(_, let new, _): t.newPromptTokens = new
+                case .reasoning(let f): t.reasoning += f
+                case .text(let f): t.text += f
+                case .searching(let q, _): t.events.append("searching"); t.query = q
+                case .searched(let o):
+                    t.events.append("searched")
+                    t.sources = o.sources.map(\.url)
+                    t.searchTokens = o.tokens
+                case .searchFailed(let r): t.events.append("searchFailed"); t.failure = r
+                case .finished(_, _, let used):
+                    t.contextUsed = used
+                    box.value = t
+                    done.signal()
+                    return
+                case .failed(let r):
+                    t.failure = r
+                    box.value = t
+                    done.signal()
+                    return
+                default: break
+                }
+                box.value = t
+            }
+            #expect(done.wait(timeout: .now() + seconds) == .success, "turn did not finish")
+            let transcript = box.value
+            transcripts.append(transcript)
+            // The next turn's history is what the interface would send: the answer only.
+            turns.append(.assistant(transcript.text))
+        }
+        return transcripts
+    }
+
+    @Test("A second searching turn searches again, and reuses what it can")
+    func secondTurn() throws {
+        let turns = try conversation([
+            "What is the memory bandwidth of the Apple M4 Max, in GB/s?",
+            "And how does that compare to the M3 Max?",
+        ])
+
+        for (index, turn) in turns.enumerated() {
+            #expect(turn.failure == nil, "turn \(index + 1) failed: \(turn.failure ?? "")")
+            #expect(turn.events.contains("searched"), "turn \(index + 1) did not search")
+            #expect(turn.text.count > 100, "turn \(index + 1) wrote no answer")
+        }
+
+        // The second turn writes its own query rather than repeating the first.
+        #expect(turns[0].query != turns[1].query)
+
+        // The context grows: the second turn's results are added to the first turn's, which
+        // the prompt no longer replays but the cache still holds up to the divergence.
+        #expect(turns[1].contextUsed > turns[0].contextUsed)
+
+        // What the second turn actually had to process. It cannot be the whole conversation:
+        // the first question is unchanged and its prefix is still in the cache. If this ever
+        // equals the full prompt, the rewind stopped landing on a checkpoint and every later
+        // turn silently pays for the whole history again.
+        #expect(turns[1].newPromptTokens < turns[1].contextUsed,
+                "the second turn reprocessed everything")
+    }
+
+    @Test("A third turn still resumes, on Gemma's route as well")
+    func thirdTurnOnGemma() throws {
+        // Gemma decides for itself, so a turn may or may not search. What must hold either way
+        // is that the conversation keeps working and the cache keeps being reused.
+        let turns = try conversation([
+            "What is the memory bandwidth of the Apple M4 Max, in GB/s?",
+            "And the M3 Max?",
+            "Which of those two would you pick for running a 70B model locally?",
+        ], model: "gemma-4-26b-a4b-q4", seconds: 900)
+
+        for (index, turn) in turns.enumerated() {
+            #expect(turn.failure == nil, "turn \(index + 1) failed: \(turn.failure ?? "")")
+            #expect(turn.text.count > 50, "turn \(index + 1) wrote no answer")
+        }
+        #expect(turns[2].newPromptTokens < turns[2].contextUsed,
+                "the third turn reprocessed everything")
+    }
+
     /// A value written on the inference queue and read on the test's thread.
     private final class Box<T>: @unchecked Sendable {
         private var storage: T

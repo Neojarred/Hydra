@@ -174,11 +174,25 @@ public struct QwenFormat: ConversationFormat {
             + Marker.thinkOpen.rawValue + "\n\n" + Marker.thinkClose.rawValue + "\n\n"
     }
 
+    /// What the query pass asks for.
+    ///
+    /// "My question above" was written when a conversation was one turn long, and it is
+    /// ambiguous the moment it is not: on the second turn of a live conversation the model
+    /// resolved "above" to the **first** question and searched for that, so a follow-up about
+    /// the M3 Max was answered from results about the M4 Max. Nothing reported it, because a
+    /// plausible query returns plausible pages and the answer reads fine until you check what
+    /// it was answering.
+    ///
+    /// It now names the last message, and says that earlier turns are context rather than the
+    /// subject. The last clause is what a follow-up needs: "and the M3 Max?" carries none of
+    /// its own nouns, and a query built from those words alone finds nothing.
     static let queryInstruction = """
-        Write the single best web search query for my question above. \
+        Write the single best web search query for my **last** message above, the one I just \
+        sent. Earlier turns are background, not the subject. \
         Reply with the query itself and nothing else: no explanation, no quotes, no label. \
-        Use the exact names, versions and numbers from my question, even if they are unfamiliar \
-        to you — they are what I am asking about.
+        Use the exact names, versions and numbers I used, even if they are unfamiliar to you: \
+        they are what I am asking about. If my last message refers back to something earlier \
+        without naming it, put the name in the query.
         """
 
     /// Hands the results back and opens the answer, from the same point the query was asked.
