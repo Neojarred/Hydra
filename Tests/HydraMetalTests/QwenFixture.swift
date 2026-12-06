@@ -29,7 +29,10 @@ struct QwenFixture {
     }
 
     /// Deterministic bytes for one tensor, chosen so nothing decodes to an extreme.
-    func bytes(for name: String, count: Int, quantized: Bool, config: Qwen35MoeConfig) -> Data {
+    func bytes(
+        for name: String, count: Int, quantized: Bool, config: Qwen35MoeConfig,
+        bits: Int? = nil
+    ) -> Data {
         var state = Self.seed(for: name)
         func next() -> UInt64 {
             state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
@@ -46,7 +49,7 @@ struct QwenFixture {
         // `7.5 · scale`, which would saturate every activation by the third layer.
         let isScale = name.hasSuffix(".scales")
         let isBias = name.hasSuffix(".biases")
-        let midpoint = Float((1 << config.quantBits) - 1) / 2
+        let midpoint = Float((1 << (bits ?? config.quantBits)) - 1) / 2
         // `A_log` feeds `exp(-exp(A_log) · softplus(…))`. Left in the same range as everything
         // else it reaches `exp(exp(0.25))`, which decays the state to nothing in two tokens and
         // makes the linear layers indistinguishable from zeros.
@@ -76,6 +79,14 @@ struct QwenFixture {
 
     func install(at root: URL, config: Qwen35MoeConfig) async throws -> URL {
         var declarations: [(name: String, shape: [Int], bytes: Int, quantized: Bool)] = []
+        // The width a tensor's scales and biases are centred for, where it is not the base.
+        var widths: [String: Int] = [:]
+        func stemOf(_ name: String) -> String {
+            for suffix in [".weight", ".scales", ".biases"] where name.hasSuffix(suffix) {
+                return String(name.dropLast(suffix.count))
+            }
+            return name
+        }
 
         // A tensor is quantized exactly when the checkpoint also carries its scales. Guessing
         // from the name fails: `linear_attn.conv1d.weight` ends in `.weight` and is BF16.
@@ -87,6 +98,20 @@ struct QwenFixture {
             let quantized = name.hasSuffix(".weight")
                 && quantizedStems.contains(String(name.dropLast(".weight".count)))
             declarations.append((name, [byteCount / (quantized ? 4 : 2)], byteCount, quantized))
+            if config.qwen4 != nil { widths[stemOf(name)] = config.residentBits }
+        }
+
+        // Qwen 4's engram tables, one a head.
+        if let engram = config.engramLayout {
+            for table in engram.tables {
+                let stem = config.engramTensorStem(layer: table.layer, head: table.head)
+                let q = table.quantization
+                declarations.append((
+                    "\(stem).weight", [q.rows, q.weightBytes / 4 / q.rows], q.weightBytes, true))
+                declarations.append(("\(stem).scales", [q.scaleBytes / 2], q.scaleBytes, false))
+                declarations.append(("\(stem).biases", [q.biasBytes / 2], q.biasBytes, false))
+                widths[stem] = config.qwen4?.engramBits
+            }
         }
 
         let blob = config.expertBlobLayout
@@ -105,6 +130,7 @@ struct QwenFixture {
                 declarations.append((
                     "\(stems[index / 3].stem).\(entry.0)", [config.expertCount, total / 4],
                     total, entry.0 == "weight"))
+                if index >= 6 { widths[stems[index / 3].stem] = config.expertDownBits }
             }
         }
 
@@ -134,7 +160,9 @@ struct QwenFixture {
         withUnsafeBytes(of: UInt64(headerJSON.count).littleEndian) { file.append(contentsOf: $0) }
         file.append(headerJSON)
         for t in declarations {
-            file.append(bytes(for: t.name, count: t.bytes, quantized: t.quantized, config: config))
+            file.append(bytes(
+                for: t.name, count: t.bytes, quantized: t.quantized, config: config,
+                bits: widths[stemOf(t.name)]))
         }
         try file.write(to: sourceRoot.appending(path: "shard-0.safetensors"))
 

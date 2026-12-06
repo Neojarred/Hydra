@@ -114,6 +114,288 @@ almost no bytes while being averaged in (M-040).
 
 ---
 
+## M-083, Qwen 4 wants 32 slots a layer, because speculation turns hits into fewer copies
+**2026-12-06, M4, 24 GiB, Qwen 4 35B-A3B Q4, greedy, MTP guesses, three tokens a verification, 8k context**
+
+Found by a user, as M-079 was: in the app, 64 slots seemed faster than 96 and than the default
+of 8. The prompts differed, and most of that was the prompts: a translation accepts more guesses
+than a reasoned answer and runs near 13 tok/s at any count. Measured with the prompt fixed.
+
+`hydra chat qwen4 <prompt> --slots N --temperature 0 --context 8192`, two rounds in opposite
+orders, the same tokens in every run of a prompt.
+
+Short answer, reasoning off, 213 tokens (the M-079 prompt):
+
+| slots | tok/s, rounds 1, 2 | verification | hits | footprint |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | 13.12, 13.25 | 172, 171 ms | 69 % | 1.5 GiB |
+| 16 | 12.89, 13.66 | 176, 165 | 77 % | 2.1 GiB |
+| 32 | 14.04, 13.82 | 160, 163 | 85 % | 3.2 GiB |
+| 48 | 13.46, 13.85 | 168, 162 | 89 % | 4.3 GiB |
+| 64 | 13.76, 13.03 | 164, 173 | 91 % | 5.4 GiB |
+| 96 | 13.68, 13.21 | 165, 170 | 92 % | 6.2 GiB |
+| 128 | 13.89, 13.98 | 162, 161 | 92 % | 6.2 GiB |
+
+Longer answer, reasoning on, 600 tokens:
+
+| slots | tok/s, rounds 1, 2 | verification | hits | footprint |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | 10.74, 11.33 | 186, 176 ms | 77 % | 1.5 GiB |
+| 32 | 10.85, 12.16 | 184, 163 | 91 % | 3.2 GiB |
+| 64 | 11.49, 12.03 | 173, 165 | 95 % | 5.5 GiB |
+| 128 | 12.08, 12.08 | 164, 164 | 97 % | 7.7 GiB |
+
+The first round of the longer test rises with run order whatever the count, so it measures the
+machine warming. The second ran in the opposite order: 32, 64 and 128 tie near 12.1, and 8 is
+last although it ran last. In the short test 32 and 128 lead and 8 is near the bottom in both
+rounds. At 128 the short run never filled its cache, which is why its footprint matches 96.
+
+**Why Qwen 4 and not Qwen 3.6.** M-079 measured Qwen 3.6 without speculation, where a hit saves
+a copy nobody was waiting long for. Since M-081 a verification borrows every expert the slot
+cache holds and copies only the rest, and copies are what a verification costs (M-082). More
+slots, fewer copies, until the hit rate flattens: 85 to 91 % at 32, 97 % at 128, while each
+slot past that takes memory from the page cache that serves the misses.
+
+**What changed.** `preferredSlotsPerLayer` is 32 for Qwen 4 and stays the minimum for Qwen 3.6.
+The gain is modest, about 7 % over 8, for 1.7 GiB more memory.
+
+---
+
+## M-082, Reading the verification's next experts early does not pay: the copies and the GPU share one memory
+**2026-12-06, M4, 24 GiB, Qwen 4 35B-A3B Q4, 8 slots a layer, greedy, MTP guesses, three tokens a verification, 97 tokens**
+
+This retires the last paragraph of M-081, which named this as the next lever.
+
+**What was built.** Decoding's guess (D-029), batched. Each layer's first half also applied the
+next layer's router to every token of the batch, as a GEMV a token since Qwen 4's router is
+BF16. After the wait, the union of those guesses started reading into a second staging bank
+while the GPU ran this layer's experts and the next layer's mixer. The next layer took what was
+already there and read only the rest. Output was unchanged and a unit test covered the two
+banks.
+
+**The guesses were good.** In chat, 59 % of the experts read early were then used, and they
+supplied 57 % of the verification's reads. Reading only each token's best two: 83 % used, 22 %
+of the reads.
+
+**The time did not move, or got worse.** The M-080 prompt, every arm run back to back in the
+same round, twice. The waits and I/O are inside the verification's layers, without the head:
+
+| | tok/s | verification | GPU waits | expert I/O |
+|---|---|---|---|---|
+| no early reads | 10.72, 10.76 | 191 ms | 66 ms | 70 ms |
+| early reads beside this layer's | 9.60, 10.16 | 203 ms | 73 ms | 75 ms |
+| early reads after this layer's | 8.31, 8.93 | 231 ms | 109 ms | 52 ms |
+| after, each token's best four | 9.02, 9.07 | 227 ms | 105 ms | 51 ms |
+
+An earlier round seemed to favour the early reads, 94 ms of I/O against 102, with the
+verification at 193 to 195 ms against 193 to 204: within drift (M-039). Varying the depth
+(best two, best four, experts two tokens agreed on) gave the same picture.
+
+**Why.** The verification's reads are mostly page-cache copies, about 30 MB a layer at roughly
+12 GB/s, so they cost CPU time and memory bandwidth, not time spent waiting for the SSD. Started
+beside this layer's own reads, the early reads compete with them. Started after them, they
+overlap the GPU instead, and the GPU slows by more than the I/O saves: its waits go from 66 ms
+to 108. The lesson resembles M-022's for a different reason. There the reads were too fast to
+leave anything to hide; here they need the same memory as the compute they would hide behind.
+
+**Decoding's own early reads**, checked while here: 8.87 and 9.73 tok/s with them against 9.24
+and 9.81 without, and mixed under speculation. Neutral on Qwen 4, so D-029 stands as it is.
+
+The code was removed. What would help is reading less, not reading earlier.
+
+---
+
+## M-081, A third of the GPU time was choosing eight experts out of 256
+**2026-12-06, M4, 24 GiB, Qwen 4 35B-A3B Q4, 8 slots a layer, greedy, 97 to 128 tokens**
+
+`HYDRA_PROFILE_KERNELS=1` now times every dispatch: each gets a compute encoder of its own with
+a GPU timestamp at its start and end (Apple GPUs sample at encoder boundaries, not dispatch
+boundaries, and a sample buffer holds at most 4096 samples). The first profile of a Qwen 4
+decoding step, 70.8 ms of GPU a token:
+
+| kernel | ms a token | calls | µs each |
+|---|---|---|---|
+| `mlx_affine_gemv_8` (resident weights) | 29.9 | 525 | 57 |
+| `router_topk` | **23.4** | 79 | **296** |
+| routed experts | 10.2 | 80 | |
+| everything else | 7.3 | | |
+
+**The router.** Top 8 of 256 logits, then a softmax over the eight, on a single thread: eight
+passes over the logits in device memory, each scanning the chosen list for every expert. It
+was written for GPT-OSS's 32 and 128 experts, and the cost is quadratic in what it skips. It
+is now one simdgroup with the logits in registers, `simd_max` for the value and `simd_min` for
+the smallest index holding it, so ties break as before and the selection is identical. 296 µs
+became 5.8. The batched router and both of Gemma's had the same loop and now share the
+selection; Gemma's decode router had been launched with one thread.
+
+**The experts.** Decoding ran 27 dispatches a layer for the routed experts: eight gate GEMVs,
+eight up, a SiLU, eight down, a scale and a sum, each 64 to 256 threadgroups and serialized by
+the encoder though the experts are independent. Two kernels now do it, an expert being a grid
+dimension: gate, up and SiLU for all eight, then down, routing weight, rank-ordered sum and the
+shared expert. Each row's arithmetic is the GEMV's. Dispatches fell from 2408 to 1379 a token
+and GPU time by only 2 ms: a dispatch costs 0.7 µs here, so the count was never the cost.
+`HYDRA_NOFUSE` keeps the old path.
+
+**The verification.** The same two kernels, batched: each (token, rank) pair finds its expert
+through a table of GPU addresses, since a verification touches up to 32 distinct experts and a
+kernel has 31 buffer slots. Before, each distinct expert was its own GEMM of 16 to 64
+threadgroups plus a transpose and a chunk sum, 60 ms of GPU a verification. The verification
+also copied every expert it used, including those already in the decoding cache; it now borrows
+those, pinned, and copies only the rest.
+
+| | before | after |
+|---|---|---|
+| one decoding step (`bench-verify`) | 119 ms (69 GPU) | 92 ms (43 GPU) |
+| verification of 2 / 3 / 4 | 174 / 194 / 211 ms | 111 / 120 / 134 ms |
+| decoding, no speculation | 7.8 to 8.6 tok/s | 9.7 tok/s |
+| prediction layer, three tokens a verification | 9.4 tok/s | 10.75 tok/s |
+| prediction layer, four | 8.2 tok/s | 8.7 to 9.6 tok/s |
+
+Output is unchanged; all 552 tests pass, including the ones comparing a verification's rows
+with plain decoding.
+
+**What is left is reads.** A decoding step is now 43 ms of GPU and 39 ms waiting for experts.
+In a real verification the expert wait is the larger part, 134 ms of a 237 ms step in one
+sample, because varied text keeps choosing experts no cache holds. Decoding hides some of
+that by guessing the next layer's experts and reading them during the current one (56 % right);
+the batched pass does not guess yet, and that is the next lever.
+
+---
+
+## M-080, Qwen 4 speculates: the guesses are good, the expert reads set the price
+**2026-12-06, M4, 24 GiB, Qwen 4 35B-A3B Q4, 8 slots a layer, greedy, 128 tokens**
+
+**The verification.** `hydra bench-verify` after a 256-token prompt, medians: one decoding step
+114 ms (70 ms of GPU), a verification of two tokens 162 ms, three 191 ms, four 205 ms. Those
+were reached in three steps: merging each layer's expert groups and the next layer's mixer into
+one command buffer, copying the batch's experts with parallel `pread` into a staging pool, and a
+4-wide GEMM tile for batches of four or fewer. Mapping the expert files without copying was
+tried twice: the whole file wired 6 GB and stalled, and per-blob mappings were slower than the
+copy.
+
+**N-gram guesses**, on a prompt that repeats itself: 13.5 tok/s against 9.8 without speculation,
+81 % of guesses accepted, output identical. On ordinary text they rarely fire: 4 verifications
+in 126 steps, 7.97 against 7.84 tok/s.
+
+**The prediction layer**, one prompt (a short Python function and its explanation), the same
+128 tokens in every run:
+
+| tokens a verification | tok/s | verification | drafting a step | guesses accepted |
+|---|---|---|---|---|
+| none | 7.84, 8.55 | | | |
+| 2 | 9.22 | 185 ms | 12 ms | 59 of 70 (84 %) |
+| 3 | 9.40 | 228 ms | 23 ms | 74 of 108 (69 %) |
+| 4 | 8.21 | 270 ms | 33 ms | 78 of 153 (51 %) |
+
+The two runs without speculation are the drift between batches (thermal, M-039); the widths
+were each run beside the second. Every guess after the first is right less often than the one
+before, and on real text a verification costs more than in the benchmark (270 ms at four
+against 205), because varied tokens choose more distinct experts and each is read once per
+pass. At four the last guess no longer pays for its reads. Three is the default with the
+drafter.
+
+**Why not the published doubling.** On a machine that holds the model, a verification of four
+costs little more than one token, so every accepted guess is nearly free. Here a verification's
+cost grows with the distinct experts it reads, about 40 ms a token, so the gain is about 10 %.
+The guesses are not the limit; the reads are.
+
+---
+
+## M-079, Slots do matter, for Gemma, and the default is now set per model
+**2026-11-14, M4, 24 GiB, Gemma 4 26B-A4B Q4 and Qwen 3.6 35B-A3B Q4, 8k context, 300 tokens**
+
+This retires the conclusion of M-055 for Gemma, and the README sentence built on it. It was
+found by a user, not by this file: in the app, same prompt each time, Gemma went from 8.4 tok/s
+at the recommended setting to 10.3 at 48 slots, 12.1 at 64 and 12.6 at 96.
+
+M-055 interleaved only Qwen, 8 against 64, found nothing, and applied the finding to Gemma.
+Gemma had only been measured unpaired, and that unpaired run showed 7.44 against 11.60 tok/s
+with GPU busy going from 24 % to 54 %. A ratio measured inside a token is the drift-resistant
+signal (M-053), and it was in the table and dismissed by analogy.
+
+### The measurement
+
+`hydra chat <model> "What are the ten cities with the highest population?" --slots N
+--tokens 300 --context 8192 --seed 7`, three rounds in three different orders, one discarded
+warm-up run first. The seed is fixed, so every run of a model generates the same tokens and
+routes to the same experts; the slot count is the only thing that differs.
+
+Gemma 4, Q4:
+
+| slots | tok/s, rounds 1, 2, 3 | median | wall a token | GPU a token | hits | footprint |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | 10.18, 11.49, 7.95 | 10.18 | 90.4 ms | 49.9 ms | 64 % | 2.69 GiB |
+| 16 | 10.93, 12.16, 11.96 | 11.96 | 81.2 | 49.9 | 74 % | 3.43 GiB |
+| 32 | 11.42, 12.80, 12.83 | 12.80 | 73.7 | 49.1 | 85 % | 4.93 GiB |
+| 48 | 12.07, 13.08, 11.46 | 12.07 | 72.3 | 48.8 | 91 % | 6.45 GiB |
+| 64 | 12.58, 13.06, 12.78 | 12.78 | 69.8 | 48.5 | 95 % | 7.96 GiB |
+| 96 | 13.35, 13.23, 10.12 | 13.23 | 66.0 | 48.5 | 98 % | 10.9 GiB |
+| 128 | 13.08, 13.09, 13.18 | 13.09 | 67.5 | 48.4 | 98 % | 11.9 GiB |
+
+Eight slots came last in all three rounds. The time per token falls with every step up to 96,
+in every round, and the GPU's share does not move.
+
+Qwen 3.6, Q4:
+
+| slots | tok/s, rounds 1, 2, 3 | median | wall a token | GPU a token | hits | footprint |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | 12.92, 12.80, 12.56 | 12.80 | 54.8 ms | 42.8 ms | 63 % | 1.04 GiB |
+| 16 | 13.09, 12.70, 11.92 | 12.70 | 55.2 | 42.7 | 70 % | 1.58 GiB |
+| 32 | 12.71, 12.35, 12.77 | 12.71 | 58.5 | 45.3 | 78 % | 2.64 GiB |
+| 64 | 11.79, 11.59, 11.98 | 11.79 | 58.3 | 45.7 | 87 % | 4.75 GiB |
+| 128 | 11.28, 11.23, 11.37 | 11.28 | 66.6 | 52.0 | 95 % | 9.00 GiB |
+
+The opposite sign. Nothing beats the minimum, and from 64 up it is slower in every round.
+
+### Why Gemma pays for a miss
+
+Between 8 and 96 slots a Gemma token gets 24 ms faster, and all but 1.4 ms of it is CPU. At 8 slots, 36 % of
+240 expert lookups miss, about 86 a token, so a miss costs about 0.28 ms. M-056 timed a warm
+`pread` of one expert at 0.26 to 0.38 ms. The figures agree.
+
+So M-055's mechanism was right: a miss is served from the page cache, not the disk. Its
+conclusion was not. A copy from page cache is cheap, but every one of them sits on the critical
+path, between the router's choice coming back to the CPU and the GPU that waits for the
+experts. Eighty-six of them are a quarter of the token. In August the other overheads were
+larger and the spread between runs was wider, and this was inside the noise. After the dispatch
+and attention work it is the largest CPU cost left in a Gemma token.
+
+### Why Qwen does not
+
+Its CPU share is 12 to 15 ms at every slot count, so the misses it avoids were not costing it
+anything measurable. Its experts are about half Gemma's size, which would make each miss
+cheaper, but not free, and why its misses disappear from the wall time is not established.
+Neither is why its GPU time rises with the cache, 42.8 ms to 52.0 between 8 and 128 slots.
+That has the look of the GPU reading from a larger, more scattered allocation, and it is a
+guess, recorded as one.
+
+### What changed
+
+The recommended count belongs to the model now, `ModelDescriptor.preferredSlotsPerLayer`:
+a quarter of the pool for Gemma, 32 of 128, and the minimum for everything else. Thirty-two is
+where Gemma's curve bends, about 70 % of the gain for 2.2 GiB; 64 buys another 5 % for 3 GiB
+more, and is one step of a stepper away for anyone who wants it. The policy, renamed from
+`balanced` to `recommended`, caps the preference at half the room the machine has left, which
+does not bind on 24 GiB and stops a smaller machine giving its page cache to the experts.
+
+A second fault turned up on the way. With the app's "recommended" switch on, the label read
+the minimum, 8, while the engine, handed no count, loaded `balanced`, 16. Both now read the
+same policy, and the footprint shown is the footprint of what will load.
+
+### What this retires
+
+M-055 for Gemma, and the README's "doubling the cache buys about 3 %", which came from a
+16-against-8 comparison when other costs dominated. M-054 stays retracted as it was: its own
+data was 8 to 24 slots on Qwen, and Qwen still shows nothing there.
+
+### The rule that generalizes
+
+A null result on one model is a result about that model. This file says it after every
+comparison and still let one model's flat curve stand for another model with half the experts
+and twice the bytes in each.
+
+---
+
 ## M-078, The key row was read eight times, and the chunk count that was right stopped being right
 **2026-08-22, M4, 24 GiB, Qwen 3.6 35B-A3B Q4**
 

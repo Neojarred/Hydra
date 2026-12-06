@@ -49,13 +49,17 @@ kernel void rope_apply(
     device float       *x        [[buffer(0)]],  // [heads * headDim], modified in place
     device const float *cosTable [[buffer(1)]],  // [headDim/2]
     device const float *sinTable [[buffer(2)]],
-    constant uint2     &dims     [[buffer(3)]],  // (heads, headDim)
+    constant uint4     &dims     [[buffer(3)]],  // (heads, headDim, rotaryDim, _)
     uint gid [[thread_position_in_grid]])
 {
     const uint heads   = dims.x;
     const uint headDim = dims.y;
+    // Only the first `rotaryDim` components of a head turn, paired `i` with `i + rotaryDim/2`,
+    // and the rest pass through untouched: Qwen's partial rotary. Gemma's proportional rotary
+    // turns the whole head with zero frequencies past its fraction, which is rotaryDim ==
+    // headDim (D-030).
     // `half` is a reserved type in Metal: this variable cannot carry that name.
-    const uint halfDim = headDim / 2u;
+    const uint halfDim = dims.z / 2u;
     if (gid >= heads * halfDim) { return; }
 
     const uint head  = gid / halfDim;
@@ -243,9 +247,46 @@ kernel void attention_decode(
 
 /// Selects the `topK` best experts, then softmax **over those logits alone**.
 ///
-/// A single lane does the selection: with 32 or 128 experts, parallelizing would cost more
-/// than the computation. On a tie the smallest index wins, without that convention, greedy
-/// decoding would not be reproducible.
+/// The selection is `simd_select_topk`'s, whose tie rule keeps greedy decoding reproducible,
+/// and the softmax is the single-lane version's exactly, so the output is too.
+///
+/// That version ran on one thread, eight passes over the logits in device memory with a scan
+/// of the chosen list for every expert. Written for 32 and 128 experts, it took 296 µs at
+/// Qwen's 256, eighty times a token: a third of a decoding step's GPU time (M-081).
+/// The `topK` largest of `count` logits in `row`, best first, every lane receiving them.
+///
+/// One simdgroup, the logits in registers, up to sixteen a lane. Each round every lane offers
+/// its best untaken logit, `simd_max` finds the value and `simd_min` over the lanes holding it
+/// the smallest index, so a tie goes to the smallest index, the order a single lane scanning
+/// upwards with a strict comparison produces. Shared by every router kernel (M-081).
+inline void simd_select_topk(
+    device const float *row, uint count, uint topK, uint lane,
+    thread float *chosenValues, thread uint *chosenIndices)
+{
+    constexpr uint kPerLane = 16u;
+    count = min(count, 32u * kPerLane);
+    float values[kPerLane];
+    for (uint j = 0; j < kPerLane; ++j) {
+        const uint e = lane + j * 32u;
+        values[j] = e < count ? row[e] : -INFINITY;
+    }
+    for (uint k = 0; k < topK; ++k) {
+        float best = -INFINITY;
+        uint bestIndex = 0xFFFFFFFFu;
+        for (uint j = 0; j < kPerLane; ++j) {
+            const uint e = lane + j * 32u;
+            if (e < count && values[j] > best) { best = values[j]; bestIndex = e; }
+        }
+        const float top = simd_max(best);
+        const uint winner = simd_min(best == top ? bestIndex : 0xFFFFFFFFu);
+        chosenValues[k] = top;
+        chosenIndices[k] = winner == 0xFFFFFFFFu ? 0u : winner;
+        for (uint j = 0; j < kPerLane; ++j) {
+            if (lane + j * 32u == winner) { values[j] = -INFINITY; }
+        }
+    }
+}
+
 kernel void router_topk(
     device const float *logits  [[buffer(0)]],  // [expertCount]
     device uint        *indices [[buffer(1)]],  // [topK]
@@ -253,26 +294,12 @@ kernel void router_topk(
     constant uint2     &dims    [[buffer(3)]],  // (expertCount, topK)
     uint lane [[thread_position_in_threadgroup]])
 {
-    if (lane != 0) { return; }
-    const uint expertCount = dims.x;
+    if (lane >= 32u) { return; }
     const uint topK = min(dims.y, 8u);
-
     float chosenValues[8];
     uint  chosenIndices[8];
-
-    for (uint k = 0; k < topK; ++k) {
-        float best = -INFINITY;
-        uint bestIndex = 0;
-        for (uint e = 0; e < expertCount; ++e) {
-            bool taken = false;
-            for (uint j = 0; j < k; ++j) { taken = taken || (chosenIndices[j] == e); }
-            if (taken) { continue; }
-            // Strictly greater: on a tie, the smaller index is kept.
-            if (logits[e] > best) { best = logits[e]; bestIndex = e; }
-        }
-        chosenValues[k] = best;
-        chosenIndices[k] = bestIndex;
-    }
+    simd_select_topk(logits, dims.x, topK, lane, chosenValues, chosenIndices);
+    if (lane != 0u) { return; }
 
     float peak = chosenValues[0];
     for (uint k = 1; k < topK; ++k) { peak = max(peak, chosenValues[k]); }

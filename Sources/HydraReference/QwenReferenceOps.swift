@@ -12,6 +12,34 @@ import HydraCore
 /// them.
 public enum QwenReferenceOps {
 
+    /// Inverse frequencies of a partial rotary: `θ^(-2i/rotaryDim)` for `i < rotaryDim / 2`.
+    ///
+    /// HF's and MLX's `default` rotary with `partial_rotary_factor`: the frequencies are spread
+    /// over the rotating width, not over the head. Gemma's proportional rotary spreads them over
+    /// the head and is a different function (D-030).
+    public static func partialInverseFrequencies(rotaryDim: Int, theta: Double) -> [Double] {
+        (0..<(rotaryDim / 2)).map { 1.0 / Foundation.pow(theta, 2.0 * Double($0) / Double(rotaryDim)) }
+    }
+
+    /// RoPE on the first `frequencies.count * 2` components of one head, paired `i` with
+    /// `i + frequencies.count`; the rest pass through. `rotate_half` over `x[..., :rotary_dim]`
+    /// and `cat` with the untouched remainder, as `apply_rotary_pos_emb` and `mx.fast.rope` do.
+    public static func applyPartialRoPE(
+        _ x: [Double], position: Double, frequencies: [Double]
+    ) -> [Double] {
+        let half = frequencies.count
+        precondition(2 * half <= x.count, "rotary wider than the head")
+        var out = x
+        for i in 0..<half {
+            let angle = position * frequencies[i]
+            let c = Foundation.cos(angle), s = Foundation.sin(angle)
+            out[i] = x[i] * c - x[i + half] * s
+            out[i + half] = x[i + half] * c + x[i] * s
+        }
+        return out
+    }
+
+
     /// `rsqrt(Σx² + eps) · x`, the l2 normalization the delta rule applies to q and k.
     ///
     /// **Not an RMS norm.** There is no division by the length and no learned weight, so it

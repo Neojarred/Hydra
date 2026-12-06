@@ -165,14 +165,23 @@ public enum ModelRuntime {
             return try Gemma4ModelRunner(
                 config: config, context: context, mapping: mapping,
                 expertCache: expertCache, contextLength: contextLength)
-        case .qwen35Moe:
+        case .qwen35Moe, .hyMT3, .qwen4:
+            // Hy-MT3 runs on Qwen's blocks with its own knobs: no recurrent layers, no
+            // attention gate, a sigmoid router and a dense first layer (D-028). Qwen 4 runs on
+            // them too, inside its hyper-connection (D-030).
             guard let config = model as? Qwen35MoeConfig else {
-                throw RuntimeError.unsupported(.qwen35Moe, actual: "\(type(of: model))")
+                throw RuntimeError.unsupported(model.architecture, actual: "\(type(of: model))")
             }
-            return try Qwen35MoeRunner(
+            let runner = try Qwen35MoeRunner(
                 config: config, context: context, mapping: mapping,
                 expertCache: expertCache, contextLength: contextLength,
                 prefillChunk: prefillChunk ?? QwenPrefillRunner.chunk)
+            // Qwen 4's prediction layer, when it was installed beside the model. Without it the
+            // model runs exactly as before, so a drafter that fails to load is only reported.
+            do { _ = try Qwen4Drafter.attach(to: runner) } catch {
+                FileHandle.standardError.write(Data("MTP drafter not loaded: \(error)\n".utf8))
+            }
+            return runner
         }
     }
 }

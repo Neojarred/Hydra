@@ -159,6 +159,15 @@ public struct Gemma4Config: Sendable, Equatable {
         SamplingDefaults(temperature: 1.0, topP: 0.95, topK: 64, presencePenalty: 0)
     }
 
+    /// A quarter of the pool: 32 of 128 on the 26B-A4B.
+    ///
+    /// Interleaved on the Q4 build at an 8k context (M-079), a token took 90 ms at 8 slots,
+    /// 74 at 32, 70 at 64 and 66 at 96, with the GPU's share flat at 48.5 ms throughout. What
+    /// more slots remove is the miss itself: a `pread` from the page cache, about 0.28 ms,
+    /// sitting between the router's choice and the GPU that waits for it. Thirty-two is where
+    /// the curve bends, about 70 % of the gain for 2.2 GiB; 64 buys another 5 % for 3 GiB more.
+    public var preferredSlotsPerLayer: Int { max(expertsPerToken, expertCount / 4) }
+
     public var expertBlobLayout: GemmaExpertBlobLayout {
         GemmaExpertBlobLayout(hiddenSize: hiddenSize, moeIntermediateSize: moeIntermediateSize)
     }

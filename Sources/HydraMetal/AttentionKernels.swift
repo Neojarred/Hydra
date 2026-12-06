@@ -110,14 +110,14 @@ public struct AttentionKernels: Sendable {
         let cosBuffer = try buffer(cos)
         let sinBuffer = try buffer(sin)
 
-        var dims = SIMD2<UInt32>(UInt32(heads), UInt32(headDim))
+        var dims = SIMD4<UInt32>(UInt32(heads), UInt32(headDim), UInt32(headDim), 0)
         let threads = heads * headDim / 2
         try run { encoder in
             encoder.setComputePipelineState(pipeline)
             encoder.setBuffer(xBuffer, offset: 0, index: 0)
             encoder.setBuffer(cosBuffer, offset: 0, index: 1)
             encoder.setBuffer(sinBuffer, offset: 0, index: 2)
-            encoder.setBytes(&dims, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
+            encoder.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
             encoder.dispatchThreads(
                 MTLSize(width: threads, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(

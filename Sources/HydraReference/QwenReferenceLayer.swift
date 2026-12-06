@@ -202,8 +202,9 @@ public struct QwenReferenceAttentionLayer {
         public var keyValueDim: Int { keyValueHeads * headDim }
         /// `q_proj` emits the gate alongside the query, so it is twice as tall.
         public var queryProjectionRows: Int { queryDim * 2 }
-        /// The pairs the rotary actually turns; the rest keep zero frequency.
-        public var rotatingPairs: Int { Int(Double(headDim) * partialRotaryFactor) / 2 }
+        /// The pairs the rotary actually turns; the components past them pass through.
+        public var rotatingPairs: Int { rotaryDim / 2 }
+        public var rotaryDim: Int { Int(Double(headDim) * partialRotaryFactor) }
     }
 
     public struct Weights: Sendable {
@@ -257,8 +258,8 @@ public struct QwenReferenceAttentionLayer {
         var key = project(weights.kProj, normed)
         let value = project(weights.vProj, normed)
 
-        let frequencies = Gemma4ReferenceOps.inverseFrequencies(
-            headDim: shape.headDim, theta: shape.ropeTheta, rotatingPairs: shape.rotatingPairs)
+        let frequencies = QwenReferenceOps.partialInverseFrequencies(
+            rotaryDim: shape.rotaryDim, theta: shape.ropeTheta)
 
         // The norms are per head, over the head dimension, and come **before** the rotary.
         var query = queryRaw
@@ -266,16 +267,16 @@ public struct QwenReferenceAttentionLayer {
             let span = (head * shape.headDim)..<((head + 1) * shape.headDim)
             let normedHead = Gemma4ReferenceOps.rmsNorm(
                 Array(query[span]), weight: weights.qNorm, eps: shape.eps)
-            let rotated = Gemma4ReferenceOps.applyRoPE(
-                normedHead, position: position, frequencies: frequencies)
+            let rotated = QwenReferenceOps.applyPartialRoPE(
+                normedHead, position: Double(position), frequencies: frequencies)
             for (i, v) in rotated.enumerated() { query[head * shape.headDim + i] = v }
         }
         for head in 0..<shape.keyValueHeads {
             let span = (head * shape.headDim)..<((head + 1) * shape.headDim)
             let normedHead = Gemma4ReferenceOps.rmsNorm(
                 Array(key[span]), weight: weights.kNorm, eps: shape.eps)
-            let rotated = Gemma4ReferenceOps.applyRoPE(
-                normedHead, position: position, frequencies: frequencies)
+            let rotated = QwenReferenceOps.applyPartialRoPE(
+                normedHead, position: Double(position), frequencies: frequencies)
             for (i, v) in rotated.enumerated() { key[head * shape.headDim + i] = v }
         }
 

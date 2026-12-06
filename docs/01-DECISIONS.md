@@ -76,6 +76,129 @@ So prefill is layer-major and grouped like Gemma's, and a chunk reads at most th
 expert pool once rather than 540 MiB a token. The prefill arena costs 92 MiB at a chunk of 256,
 inside the 128 MiB scratch reserve.
 
+## D-030, Qwen 4 runs on the Qwen blocks, with its prediction layer as the drafter
+**2026-12-06, from `unsloth/Qwen4-35B-A3B-MLX-4bit`, `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and mlx-vlm's `qwen4_exp` code**
+
+Qwen 4 35B-A3B keeps Qwen 3.6's skeleton (40 layers, three Gated DeltaNet layers to one
+attention layer, 256 experts of which 8 are routed, a gated shared expert) and adds three things
+around it. All three run inside `Qwen35MoeRunner`, selected by `Qwen35MoeConfig.qwen4`, with
+`Qwen4Stack` holding what is new:
+
+- **Hyper-connections.** The residual is four streams of 2048 (8192 in all). Every block reads a
+  mix of them through a low-rank down and up projection with four inject rows, and writes back
+  through the same; a final mixer folds the four into one before the head. There is no input
+  norm, post-attention norm or final norm, so the blocks read the mix directly.
+- **The engram at layer 1** (the config says `ple_layer_ids: [2]`; the tensors are under
+  `layers.1`). Hashed n-gram tables, 11.5 GB at 4 bits, read from `engram.bin` per token on the
+  CPU, gated against the streams and convolved over the last few rows. The tables never enter
+  the GPU working set.
+- **Sparse attention past 2048 tokens.** Each attention layer has an indexer that pools keys in
+  blocks of four and picks the 2048 most relevant positions. Below the budget it is exact
+  attention. The ring of the current block's rows is auxiliary state, checkpointed and restored
+  with the recurrent layers.
+
+Resident weights are 8-bit, experts 4-bit with a 5-bit down projection. The vision tower is
+Qwen 3.6's with this checkpoint's weights.
+
+### Two bugs found on the way, both affecting Qwen 3.6
+
+- **Partial rotary.** At `partial_rotary_factor` 0.25 only 64 of a head's 256 components turn,
+  pairing `i` with `i + 32` at frequencies spread over 64. The runner paired `i` with
+  `i + 128` and spread the frequencies over 256. Text-only output was fluent, which is why it
+  survived; the logits moved once it was fixed.
+- **Text after an image.** An image advances the temporal axis by one and spends its grid on the
+  other two, so the text that follows continues from the furthest rotary position plus one, not
+  from the cache position. The runner now keeps that offset (`ropeDeltas`), which a rewind
+  trims.
+
+### Speculative decoding
+
+A verification of up to four tokens is one batched pass: the prefill's kernels, a 4-wide GEMM
+tile, and the experts of the whole batch read once by parallel `pread` into a staging pool
+(mapping the expert files instead wired the whole file and was slower). The pass cuts back after
+any token: the chunk kernels write each token's recurrent state and convolution window, `settle`
+copies back the one the kept prefix ends on, the engram history is rebuilt from its saved rows
+plus the kept tokens' rows, and the indexer ring rows of rejected positions are restored. Four
+tokens is the limit because a wider pass would overwrite a ring row twice.
+
+`step` draws the first token, verifies it with the guesses, and samples each row in order. A
+rejected guess's own draw is returned as a one-hot distribution and consumed by the next step
+without drawing again, so every emitted token is drawn exactly once from the distribution plain
+decoding would use: output is identical, which `QwenSpeculationTests` asserts for every prefix
+on both architectures.
+
+### The prediction layer
+
+Qwen 4 ships one MTP layer; the unsloth conversion drops it and the mlx-community one keeps it.
+`Qwen4MTPInstaller` fetches only its 76 tensors (486 MiB) by range request and installs it as a
+one-layer model in the model's `mtp` folder, through the ordinary plan and repacker. Three
+encoding differences are settled there: the inject rows are appended to the down projection,
+groups of 128 become two groups of 64, and **every norm weight is shifted by one**, since that
+checkpoint stores them centred at zero for a runtime that multiplies by `1 + w` while the model's
+own conversion stores `1 + w`. Missing that shift gives a drafter that runs and guesses badly.
+
+`Qwen4Drafter` follows the model a token behind: position `i` reads the model's four streams
+after token `i` and the embedding of token `i + 1`, each normed and projected, through one
+attention and mixture layer with its own cache and final mixer, then the main head. Pairs are
+queued as the model reads tokens and run in batches. A guess runs the queue with the next
+token's pair, and each further guess feeds the layer its own streams and is taken back
+afterwards, so only exact pairs stay in its history. It checkpoints with the model and rewinds
+with it; if it ever cannot follow, it switches itself off until the next reset. It attaches when
+the `mtp` folder exists, and the app installs it with the model.
+
+**Measured** (M-080): 84 % of first guesses are right, and each verified token costs about
+40 ms on this 24 GB M4, where 8 of 256 experts a layer are cached and a verification reads every
+distinct expert its tokens chose. Three tokens a verification is best: 9.40 tok/s against 8.55
+without speculation, 9.22 at two, 8.21 at four. After the kernel work of M-081, 10.75 against
+9.7, and three is still best. The default is three with the drafter and four
+with n-gram guesses. The gain is bounded by expert reads, not by the guesses: on a machine that
+holds the model in memory a verification costs nearly what one token does, which is where the
+published doubling comes from.
+
+**What would overturn it:** a verification whose expert reads grow less than linearly with its
+width (better staging, or more memory), which would make four tokens, or a tree of guesses,
+pay; or a drafter whose second and third guesses were right as often as its first.
+
+## D-028, Hy-MT3 is a Qwen variant, not a fourth runtime
+**2026-12-05, from `netprojects/Hy-MT3-30B-A3B-MLX-6bit` and Tencent's `hy_v3` modeling code**
+
+Tencent's Hy-MT3-30B-A3B is a translation model with the GLM4-MoE shape: 48 layers, 128 experts
+of which 8 are routed, one shared expert, grouped-query attention with per-head norms. That is
+Qwen's mixture block with different knobs, so it runs on `Qwen35MoeRunner` and the Qwen repack
+plan, selected by `Qwen35MoeConfig.family`, and gets its own `ModelArchitecture` case only
+because its tokenizer, prompt and purpose differ (D-023's three dispatch points).
+
+What differs, and where it is handled:
+
+- **Every layer is full attention, with no output gate.** `q_proj` writes the query directly,
+  and the split and the gate are skipped. RoPE is full width at theta 11,158,840.
+- **The router is a sigmoid with a selection bias.** Experts are chosen by the top 8 of
+  `sigmoid(logit) + e_score_correction_bias` and weighted by the sigmoid alone, normalized over
+  the chosen and multiplied by 2.826. The bias chooses and never weighs; a router that used the
+  biased score for both would still produce eight weights summing to the scale. Kernels in
+  `hy.metal`, checked against a double-precision reference in `HyRouterKernelTests`. The router
+  weight is BF16, not quantized, and runs per token in prefill so its summation order matches
+  decoding.
+- **The shared expert has no gate.** Its output is added as is.
+- **Layer 0 is dense**, an MLP of 6912. It has no expert file, so the expert pool, the slot
+  cache and the memory budget count `expertLayerCount`, 47, not 48. Decoding folds the dense
+  layer into the next layer's command buffer, since nothing in it needs the CPU.
+- **Everything but the router is 6-bit, group 64.** A row is a little-endian bit stream, so a
+  value can straddle two words; the smallest whole unit is three words, sixteen values. The
+  GEMV and GEMM read a unit at a time, and the GEMM keeps the GEMV's order exactly, which
+  `MLXAffineKernelTests` checks as equality, not a tolerance. The CPU oracle reads the stream
+  bit by bit, independent of the kernels' unit structure.
+
+The tokenizer is byte-level BPE behind a sequence of three isolated regex splits; ids match
+Hugging Face `tokenizers` on fifteen goldens, Chinese, Japanese, Greek, code and CRLF included.
+
+**Translation is a prompt, not a mode of the runtime.** The request is the model card's own
+template, the Chinese one when the target is Chinese, with the card's terminology
+intervention as an optional glossary. Each message is translated alone: the model is trained on
+single requests, and earlier translations replayed ahead of the current one would read to it as
+more text to translate. Reasoning is switched off in the template and the model has no tool
+dialect, so the app shows a language picker and a glossary in place of those controls.
+
 ## D-027, Gated DeltaNet semantics, transcribed rather than inferred
 **2026-08-12, from `transformers/models/qwen3_5/modeling_qwen3_5.py`**
 

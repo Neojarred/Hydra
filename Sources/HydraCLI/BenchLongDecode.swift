@@ -57,7 +57,7 @@ enum BenchLongDecode {
     ) throws {
         let context = try MetalContext()
         let profile = context.hardwareProfile(memoryBandwidth: 94e9, diskBandwidth: 5.5e9)
-        let policy: ExpertCachePolicy = slotsPerLayer.map { .slotsPerLayer($0) } ?? .balanced
+        let policy: ExpertCachePolicy = slotsPerLayer.map { .slotsPerLayer($0) } ?? .recommended
         let budget = MemoryBudget(
             config: model, hardware: profile, contextLength: contextLength, policy: policy)
 

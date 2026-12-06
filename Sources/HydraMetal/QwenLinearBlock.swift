@@ -117,11 +117,16 @@ public struct QwenLinearBlock {
         let keySpan = config.linearKeyHeads * config.linearKeyHeadDim
         let float = MemoryLayout<Float>.size
 
-        try encoder.rmsNorm(
-            input: hidden, inputOffset: 0,
-            scale: weights.inputNorm.buffer, scaleOffset: weights.inputNorm.offset,
-            output: scratch.normed, outputOffset: 0,
-            size: hiddenSize, eps: config.rmsNormEps, in: commandBuffer)
+        // Qwen 4 has no input norm: its hyper-connection has already written the mixed
+        // input into `scratch.normed`, and takes the output from `scratch.projected` (D-030).
+        let hyperConnected = config.qwen4 != nil
+        if !hyperConnected {
+            try encoder.rmsNorm(
+                input: hidden, inputOffset: 0,
+                scale: weights.inputNorm.buffer, scaleOffset: weights.inputNorm.offset,
+                output: scratch.normed, outputOffset: 0,
+                size: hiddenSize, eps: config.rmsNormEps, in: commandBuffer)
+        }
 
         // The four projections all read the normalized input.
         try encoder.encodeProjection(
@@ -169,7 +174,7 @@ public struct QwenLinearBlock {
             weight: weights.normWeight.buffer, weightOffset: weights.normWeight.offset,
             gate: scratch.z, output: scratch.gated,
             heads: config.linearValueHeads, dim: config.linearValueHeadDim,
-            eps: config.rmsNormEps, in: commandBuffer)
+            eps: config.rmsNormEps, sigmoidGate: config.gatedNormUsesSigmoid, in: commandBuffer)
 
         try encoder.encodeProjection(
             weights.outProj, input: scratch.gated, inputOffset: 0,
@@ -177,6 +182,7 @@ public struct QwenLinearBlock {
             rows: hiddenSize, cols: zDim, in: commandBuffer)
 
         // The residual is the block's input, not its normalized form.
+        if hyperConnected { return }
         try encoder.addInPlace(
             target: hidden, targetOffset: 0, addend: scratch.projected, addendOffset: 0,
             size: hiddenSize, in: commandBuffer)

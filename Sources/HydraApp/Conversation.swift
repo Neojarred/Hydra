@@ -145,6 +145,14 @@ public struct Message: Identifiable, Codable, Sendable, Equatable {
     public var hasSeveralVariants: Bool { variants.count > 1 }
 
     /// The text passed to the model: the message and its attachments.
+    /// The text a translator is given: attached files' contents and the message, with none of
+    /// the `--- name ---` framing `promptText` adds. Hy-MT3 translates what it is handed, and a
+    /// file name in the middle of it would come back translated.
+    public var translationSource: String {
+        let files = attachments.filter { !$0.isImage }.map(\.content)
+        return (files + [text]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
     public var promptText: String {
         guard !attachments.isEmpty else { return text }
         var out = ""
@@ -210,6 +218,27 @@ public struct GenerationSettings: Codable, Sendable, Equatable {
     /// tokens, which is 17 seconds of prefill on Qwen and just under what an image already
     /// costs. Raising it buys sources and spends seconds, one for one.
     public var searchTokenBudget: Int = 1000
+
+    /// The language a translator writes into, by code. Optional so conversations saved
+    /// before translation existed decode; `nil` reads as English.
+    public var translateTo: String?
+    /// Fixed renderings, one `source = target` a line: the model card's terminology
+    /// intervention, put ahead of the request.
+    public var glossary: String?
+
+    public var targetLanguage: HyMT3Prompt.Language {
+        translateTo.flatMap(HyMT3Prompt.language(named:))
+            ?? HyMT3Prompt.language(named: "en")!
+    }
+
+    public var glossaryTerms: [HyMT3Prompt.Term] {
+        (glossary ?? "").split(whereSeparator: \.isNewline).compactMap { line in
+            let pair = line.split(separator: "=", maxSplits: 1)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard pair.count == 2, !pair[0].isEmpty, !pair[1].isEmpty else { return nil }
+            return HyMT3Prompt.Term(source: pair[0], target: pair[1])
+        }
+    }
 
     public init() {}
 

@@ -111,6 +111,8 @@ public enum ConversationFormats {
         case .gptOss: return HarmonyFormat()
         case .gemma4: return Gemma4Format()
         case .qwen35Moe: return QwenFormat()
+        case .hyMT3: return HyMT3Format()
+        case .qwen4: return Qwen4Format()
         }
     }
 }

@@ -175,8 +175,8 @@ public struct MLXExpertBlobLayout: ExpertBlob, Equatable {
     public let payloadBytes: Int
     public let strideBytes: Int
 
-    /// The quantization of the `gate`/`up` matrices, and of `down`. They differ in shape, not
-    /// in bit width.
+    /// The quantization of the `gate`/`up` matrices, and of `down`. They differ in shape, and in
+    /// Qwen 4's build in width too: `down` is 5-bit where `gate` and `up` are 4 (D-030).
     public let gateLayout: MLXAffineLayout
     public let downLayout: MLXAffineLayout
 
@@ -190,11 +190,15 @@ public struct MLXExpertBlobLayout: ExpertBlob, Equatable {
 
     public var sourceBytes: Int { slots.reduce(0) { $0 + $1.byteCount } }
 
-    public init(hiddenSize: Int, moeIntermediateSize: Int, bits: Int, groupSize: Int) {
+    public init(
+        hiddenSize: Int, moeIntermediateSize: Int, bits: Int, downBits: Int? = nil,
+        groupSize: Int
+    ) {
         let gate = MLXAffineLayout(
             bits: bits, groupSize: groupSize, rows: moeIntermediateSize, cols: hiddenSize)
         let down = MLXAffineLayout(
-            bits: bits, groupSize: groupSize, rows: hiddenSize, cols: moeIntermediateSize)
+            bits: downBits ?? bits, groupSize: groupSize, rows: hiddenSize,
+            cols: moeIntermediateSize)
         self.gateLayout = gate
         self.downLayout = down
 

@@ -26,6 +26,21 @@ public final class BPETokenizer: @unchecked Sendable {
         #"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"#
         + #"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
 
+    /// Hy-MT3's pre-tokenizer: three `Split` steps run **in sequence**, each one isolating its
+    /// matches inside the pieces the previous one left. Read from the checkpoint's
+    /// `tokenizer.json`, the CJK range written as escapes rather than as the literal characters
+    /// the file carries.
+    ///
+    /// Not one alternation. Digits are cut into threes first and CJK runs isolated second, so by
+    /// the time the GPT-2-like third pattern runs, neither can be absorbed into a neighbouring
+    /// word, which a single pattern would allow.
+    public static let hyMT3PretokenSequence: [String] = [
+        #"\p{N}{1,3}"#,
+        #"[\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+"#,
+        ##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"##
+            + #"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#,
+    ]
+
     public static let pretokenPattern =
         #"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"#
         + #"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"#
@@ -38,6 +53,8 @@ public final class BPETokenizer: @unchecked Sendable {
     /// Mergeable pair → rank. The lowest rank is applied first.
     private let mergeRanks: [Pair: Int]
     private let regex: NSRegularExpression?
+    /// The sequence form, for a model that splits in several passes. Exclusive with `regex`.
+    private let splitSequence: [NSRegularExpression]
     public let conventions: Conventions
 
     public let specialTokens: [String: Int]
@@ -87,6 +104,9 @@ public final class BPETokenizer: @unchecked Sendable {
         public var ignoreMerges: Bool
         /// The pattern used to pre-split, or `nil` when the model does not pre-split.
         public var preTokenizerPattern: String?
+        /// Patterns applied one after another, each isolating its matches within the pieces
+        /// the last produced. Empty for every model but Hy-MT3.
+        public var preTokenizerSequence: [String] = []
 
         public static let gptOss = Conventions(
             normalization: .none, encoding: .byteLevel, ignoreMerges: true,
@@ -103,11 +123,30 @@ public final class BPETokenizer: @unchecked Sendable {
             normalization: .nfc, encoding: .byteLevel, ignoreMerges: false,
             preTokenizerPattern: BPETokenizer.qwenPretokenPattern)
 
+        /// Qwen 4: the same pre-tokenizer pattern and byte-level encoding as Qwen 3.6, and
+        /// **no normalizer and `ignore_merges: true`**, read from its `tokenizer.json`. Both
+        /// differ from 3.6, and either alone yields token ids the model was not trained on for
+        /// some inputs: NFC rewrites decomposed accents, and a piece in the vocabulary that the
+        /// merges would split differently is taken whole.
+        public static let qwen4 = Conventions(
+            normalization: .none, encoding: .byteLevel, ignoreMerges: true,
+            preTokenizerPattern: BPETokenizer.qwenPretokenPattern)
+
         /// Gemma 4: the normalizer replaces spaces before anything else runs, so its declared
         /// `Split(" ")` pre-tokenizer matches nothing and the merges see the whole string.
         public static let gemma4 = Conventions(
             normalization: .none, encoding: .metaSpaceWithByteFallback, ignoreMerges: false,
             preTokenizerPattern: nil)
+
+        /// Hy-MT3: byte-level, no normalizer, `ignore_merges` false, and a pre-tokenizer of three
+        /// splits in sequence rather than one pattern.
+        public static let hyMT3: Conventions = {
+            var conventions = Conventions(
+                normalization: .none, encoding: .byteLevel, ignoreMerges: false,
+                preTokenizerPattern: nil)
+            conventions.preTokenizerSequence = BPETokenizer.hyMT3PretokenSequence
+            return conventions
+        }()
 
         /// The conventions a model's vocabulary is keyed by.
         ///
@@ -122,6 +161,8 @@ public final class BPETokenizer: @unchecked Sendable {
             case .gptOss: return .gptOss
             case .gemma4: return .gemma4
             case .qwen35Moe: return .qwen
+            case .hyMT3: return .hyMT3
+            case .qwen4: return .qwen4
             }
         }
 
@@ -183,6 +224,9 @@ public final class BPETokenizer: @unchecked Sendable {
         self.regex = try conventions.preTokenizerPattern.map {
             try NSRegularExpression(pattern: $0)
         }
+        self.splitSequence = try conventions.preTokenizerSequence.map {
+            try NSRegularExpression(pattern: $0)
+        }
 
         if specialTokens.isEmpty {
             self.specialRegex = nil
@@ -234,6 +278,10 @@ public final class BPETokenizer: @unchecked Sendable {
     private func encodeOrdinary(_ text: String) -> [Int] {
         guard !text.isEmpty else { return [] }
 
+        if !splitSequence.isEmpty {
+            return Self.split(text, by: splitSequence).flatMap { applyMerges(normalized($0)) }
+        }
+
         // A model that does not pre-split hands the whole run to the merges. Gemma is that
         // case: its normalizer replaces spaces before its declared `Split(" ")` ever runs, so
         // the pre-tokenizer matches nothing.
@@ -249,6 +297,37 @@ public final class BPETokenizer: @unchecked Sendable {
             out.append(contentsOf: applyMerges(normalized(piece)))
         }
         return out
+    }
+
+    /// `Split(behavior: Isolated)` applied in sequence: every match becomes its own piece, and
+    /// so does every stretch between matches. Each pattern runs over each piece the previous
+    /// one produced, never over the joined text.
+    static func split(_ text: String, by patterns: [NSRegularExpression]) -> [String] {
+        var pieces = [text]
+        for pattern in patterns {
+            var next: [String] = []
+            next.reserveCapacity(pieces.count * 2)
+            for piece in pieces {
+                let ns = piece as NSString
+                var cursor = 0
+                pattern.enumerateMatches(
+                    in: piece, range: NSRange(location: 0, length: ns.length)
+                ) { match, _, _ in
+                    guard let match, match.range.length > 0 else { return }
+                    if match.range.location > cursor {
+                        next.append(ns.substring(with: NSRange(
+                            location: cursor, length: match.range.location - cursor)))
+                    }
+                    next.append(ns.substring(with: match.range))
+                    cursor = match.range.location + match.range.length
+                }
+                if cursor < ns.length {
+                    next.append(ns.substring(from: cursor))
+                }
+            }
+            pieces = next
+        }
+        return pieces
     }
 
     /// Puts text into the form the vocabulary is keyed by.

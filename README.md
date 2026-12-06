@@ -15,6 +15,7 @@ fit.
 |---|---:|---:|---:|---:|
 | Qwen 3.6 35B-A3B (Q4) | 18.2 GiB | **0.87 GiB** | **5 %** | 8 to 14 tok/s |
 | Qwen 3.6 35B-A3B (Q8) | 34.3 GiB | 1.34 GiB | 4 % | ~5 tok/s |
+| Hy-MT3 30B-A3B (Q6), translator | 22.8 GiB | 1.28 GiB | 6 % | ~4 tok/s |
 | Gemma 4 26B-A4B (Q4) | 14.6 GiB | 1.83 GiB | 13 % | 8.0 to 8.6 tok/s |
 | Gemma 4 26B-A4B (BF16) | 48.1 GiB | 3.69 GiB | 8 % | 1.6 to 2.4 tok/s |
 | GPT-OSS 20B | 12.8 GiB | 2.74 GiB | 21 % | ~9 tok/s |
@@ -58,12 +59,17 @@ mysterious.
 The expert pool lives on SSD. A bounded, LFU-evicted slot cache holds a few experts per layer;
 dense weights stay memory-mapped.
 
-One measured result is worth flagging, because it is the opposite of the obvious: **a bigger
-cache is not reliably better**. On GPT-OSS 120B, thirty-two slots per layer (14.2 GiB) are
-slower than four (1.78 GiB), because the process cache displaces the OS page cache that was
-serving the misses cheaply. On Gemma 4 the curve is flatter, and doubling the cache buys about
-3 % of decode for 758 MiB. The small footprint is not a compromise here. It is close to
-optimal.
+How many experts to keep depends on the model, and the answer differs in sign. On Gemma 4 a
+miss costs a copy from the OS page cache, about 0.28 ms, and every miss stalls the GPU, which is
+waiting for that expert. Going from 8 slots a layer to 32 makes decoding 25 % faster for 2.2 GiB
+more memory. On Qwen 3.6 no slot count beats the minimum, and from 64 up it gets slower. On
+Qwen 4, which speculates, 32 slots are about 7 % faster than 8: a verification reuses what the
+cache holds and copies only the rest, and past 32 the gain stops. On
+GPT-OSS 120B, which does not fit in memory, thirty-two slots (14.2 GiB) are slower than four
+(1.78 GiB), because the process cache pushes out the page cache that was serving misses
+cheaply. Hydra loads each model at its own measured count, 32 for Gemma and Qwen 4 and the
+minimum for the others, and the setting stays exposed for anyone who wants to trade memory for
+speed.
 
 Prompt processing runs a chunk of tokens through each layer together, so an expert is read once
 for the whole chunk rather than once per token that wanted it, and the projections are
@@ -107,8 +113,9 @@ layout on the fly, never holding more than 51 MiB in memory while doing so. Star
 from the sidebar.
 
 Currently available: **Qwen 3.6 35B-A3B** in the 4-bit and 8-bit MLX quantizations,
-**Gemma 4 26B-A4B** in Google's BF16 release and in the 4-bit MLX quantization, and **GPT-OSS
-20B and 120B** in OpenAI's published MXFP4. DeepSeek is planned.
+**Gemma 4 26B-A4B** in Google's BF16 release and in the 4-bit MLX quantization, **GPT-OSS
+20B and 120B** in OpenAI's published MXFP4, and **Hy-MT3 30B-A3B**, a translator, in a 6-bit
+MLX build. DeepSeek is planned.
 
 The two Qwen builds trade the other way round from what the names suggest. 8-bit is not the
 smaller option: it is 34 GiB against 18 on disk, 2.4 GiB resident against 1.4, and it reads
@@ -208,6 +215,25 @@ once and cites what it read. It keeps its reasoning while doing so. Qwen is not 
 choice, for the reason above, and searches on every turn instead.
 
 GPT-OSS has no search yet; the switch is disabled for it.
+
+### Translating
+
+**Hy-MT3 is a translator, and the app treats it as one.** Tencent's Hy-MT3-30B-A3B, in its
+6-bit MLX build, translates between 102 languages. Load it and the composer swaps the reasoning
+and search controls for a target language and a glossary. Each message is translated on its own
+in the model card's own request template, so pasting a paragraph and getting a paragraph back is
+the whole interaction. The glossary takes one `source = target` a line and pins those renderings,
+which is the card's terminology intervention.
+
+From the command line:
+
+```bash
+hydra translate --to el "The museum opens at nine in the morning."
+hydra translate --to ja --term "Hydra=ハイドラ" < notes.txt
+```
+
+It runs on the Qwen machinery with a different router, a dense first layer and 6-bit weights;
+`docs/01-DECISIONS.md` D-028 has what differs and why.
 
 ### Where models are stored, and how to remove them
 

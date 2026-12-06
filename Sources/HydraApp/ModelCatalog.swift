@@ -88,6 +88,27 @@ public struct CatalogEntry: Identifiable, Sendable, Equatable {
             model: Qwen35MoeConfig.a3bQ8,
             summary: "The same model at 8 bits: twice the install and twice the bytes read per "
                 + "token, bought for accuracy."),
+        // Unsloth's conversion again, not Qwen's: there is no first-party MLX release. The
+        // experts' down projection is 5-bit and everything outside the experts 8-bit, which is
+        // why the install is the 3.6 Q4's size plus the 11.5 GB engram (D-030).
+        CatalogEntry(
+            id: "qwen-4-35b-a3b-q4",
+            repository: "unsloth/Qwen4-35B-A3B-MLX-4bit",
+            displayName: "Qwen 4 35B-A3B (Q4)",
+            model: Qwen35MoeConfig.qwen4A3BQ4,
+            summary: "40 layers, 256 experts per layer, 8 active per token, four residual "
+                + "streams, an n-gram memory read from disk, and sparse attention past 2K "
+                + "tokens."),
+        // A translator, not a chat model. Tencent's Hy-MT3 in a community MLX conversion at
+        // 6 bits, the width its publisher recommends: the 4-bit build changes the next token
+        // against BF16 three times in a hundred, the 6-bit build never did in their check.
+        CatalogEntry(
+            id: "hy-mt3-30b-a3b-q6",
+            repository: "netprojects/Hy-MT3-30B-A3B-MLX-6bit",
+            displayName: "Hy-MT3 30B-A3B Translator (Q6)",
+            model: Qwen35MoeConfig.hyMT3Q6,
+            summary: "Tencent's translation model: 102 languages, 48 layers, 128 experts per "
+                + "layer, 8 active per token. Translates only; it does not chat."),
     ]
 
     public static func entry(id: String) -> CatalogEntry? { all.first { $0.id == id } }

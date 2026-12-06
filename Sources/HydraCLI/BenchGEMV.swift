@@ -298,6 +298,28 @@ enum BenchGEMV {
     }
 
     static func run(config: Gemma4MLXConfig) throws {
+        try run(shapes: shapes(config), groupSize: config.groupSize)
+    }
+
+    /// Hy-MT3's decode shapes, each at its checkpoint's 6 bits and again at 4, so the 6-bit
+    /// kernel is judged against the 4-bit one on the same matrix rather than on a different
+    /// model's.
+    static func runHy(config c: Qwen35MoeConfig = .hyMT3Q6) throws {
+        let base: [(String, Int, Int)] = [
+            ("q_proj", c.queryDim, c.hiddenSize),
+            ("k_proj", c.keyValueHeadCount * c.headDim, c.hiddenSize),
+            ("o_proj", c.hiddenSize, c.queryDim),
+            ("expert.gate", c.moeIntermediateSize, c.hiddenSize),
+            ("expert.down", c.hiddenSize, c.moeIntermediateSize),
+            ("dense.gate", c.denseIntermediateSize, c.hiddenSize),
+            ("head", c.vocabSize, c.hiddenSize),
+        ]
+        try run(
+            shapes: base.flatMap { [($0.0, $0.1, $0.2, 6), ($0.0, $0.1, $0.2, 4)] },
+            groupSize: c.groupSize)
+    }
+
+    static func run(shapes: [(String, Int, Int, Int)], groupSize: Int) throws {
         let context = try MetalContext()
         let device = context.device
         let forward = ForwardEncoder(context: context)
@@ -307,9 +329,9 @@ enum BenchGEMV {
         print("  " + pad("shape", 20) + pad("rows", 9) + pad("cols", 7) + pad("bits", 6)
             + pad("MiB", 8) + pad("µs", 9) + pad("GB/s", 8) + "% of BW")
 
-        for (name, rows, cols, bits) in shapes(config) {
+        for (name, rows, cols, bits) in shapes {
             let layout = MLXAffineLayout(
-                bits: bits, groupSize: config.groupSize, rows: rows, cols: cols)
+                bits: bits, groupSize: groupSize, rows: rows, cols: cols)
             let wordBytes = rows * layout.wordsPerRow * 4
             let groupBytes = rows * layout.groupsPerRow * 2
             let bytes = wordBytes + 2 * groupBytes
@@ -337,7 +359,7 @@ enum BenchGEMV {
                         words: words, wordsOffset: 0, scales: scales, scalesOffset: 0,
                         biases: biases, biasesOffset: 0, input: x, inputOffset: 0,
                         output: y, outputOffset: 0, rows: rows, cols: cols,
-                        bits: bits, groupSize: config.groupSize, in: cb)
+                        bits: bits, groupSize: groupSize, in: cb)
                 }
                 context.commit(cb)
                 cb.waitUntilCompleted()

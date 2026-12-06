@@ -188,20 +188,24 @@ public enum MLXAffine {
     ///
     /// - Parameters:
     ///   - words: the row's packed 32-bit words, low-order value first.
-    ///   - bits: 4 or 8.
+    ///   - bits: 4, 6 or 8.
     ///
-    /// The order inside a word is the trap: the **first** value occupies the least significant
-    /// bits. Reading them high-first reverses each group of eight, which leaves every byte
-    /// present and every weight in the wrong column.
+    /// The row is one little-endian bit stream: value `v` is bits `v·bits ..< (v+1)·bits`.
+    /// At 4 and 8 bits that is "the first value in the least significant bits of each word";
+    /// at 6 bits a value can straddle two words (the fifth and tenth of every sixteen), which
+    /// is why this reads the stream and not the words. Reading them high-first reverses each
+    /// word's values, which leaves every byte present and every weight in the wrong column.
     public static func unpack(words: [UInt32], bits: Int) -> [Int] {
-        let perWord = 32 / bits
-        let mask = UInt32((1 << bits) - 1)
+        let count = words.count * 32 / bits
+        let mask = UInt64((1 << bits) - 1)
         var out: [Int] = []
-        out.reserveCapacity(words.count * perWord)
-        for word in words {
-            for slot in 0..<perWord {
-                out.append(Int((word >> UInt32(slot * bits)) & mask))
-            }
+        out.reserveCapacity(count)
+        for value in 0..<count {
+            let bit = value * bits
+            let word = bit / 32
+            let low = UInt64(words[word])
+            let high = word + 1 < words.count ? UInt64(words[word + 1]) : 0
+            out.append(Int(((low | high << 32) >> UInt64(bit % 32)) & mask))
         }
         return out
     }
@@ -225,7 +229,7 @@ public enum MLXAffine {
         words: [UInt32], scales: [Double], biases: [Double],
         rows: Int, cols: Int, bits: Int, groupSize: Int, x: [Double]
     ) -> [Double] {
-        let wordsPerRow = cols / (32 / bits)
+        let wordsPerRow = cols * bits / 32
         let groupsPerRow = cols / groupSize
         return (0..<rows).map { row in
             let decoded = dequantize(

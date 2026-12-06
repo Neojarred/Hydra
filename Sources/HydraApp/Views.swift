@@ -337,7 +337,10 @@ struct LoadSettingsView: View {
             // The bounds come from the selected model and this machine, not from a constant.
             // `nil` means no Metal device, or a model this machine cannot hold at all.
             let entry = model.settingsEntry
-            let bounds = entry.flatMap { model.slotBounds(for: $0, at: model.slotsPerLayer) }
+            let bounds = entry.flatMap {
+                model.slotBounds(
+                    for: $0, at: model.useRecommendedSlots ? nil : model.slotsPerLayer)
+            }
 
             Toggle(isOn: $model.useRecommendedSlots) {
                 Label(
@@ -347,12 +350,17 @@ struct LoadSettingsView: View {
             }
             .font(.caption)
             .disabled(model.loaded != nil)
+            // Turning the recommendation off starts the stepper from it, not from wherever it
+            // was last left: the useful question is "more or fewer than recommended".
+            .onChange(of: model.useRecommendedSlots) { _, recommended in
+                if !recommended, let bounds { model.slotsPerLayer = bounds.recommended }
+            }
 
             if !model.useRecommendedSlots, let bounds {
                 Stepper(
                     "\(model.slotsPerLayer) slots per layer",
                     value: $model.slotsPerLayer,
-                    in: bounds.recommended...max(bounds.recommended, bounds.maximum),
+                    in: bounds.minimum...bounds.maximum,
                     step: 4)
                     .font(.caption)
                     .disabled(model.loaded != nil)
@@ -368,13 +376,11 @@ struct LoadSettingsView: View {
 
     /// What the current choice costs, in the terms the setting is actually about.
     ///
-    /// Deliberately does **not** promise that more slots decode faster. It used to, and
-    /// interleaved measurement found no effect on this machine at any count between 8 and 24
-    /// (M-054, retracted): the reads more slots save are already served from page cache. What
-    /// they reliably do is raise the footprint, which is the number shown.
-    private func caption(
-        entry: CatalogEntry?, bounds: (recommended: Int, maximum: Int, footprint: Int)?
-    ) -> String {
+    /// It says that more slots can be faster, and that it depends on the model, because both
+    /// are measured (M-079): Gemma 4 gains 25 % from 8 to 32 slots, Qwen 3.6 gains nothing.
+    /// An earlier version said more slots never helped, generalized from Qwen and a narrow
+    /// range, and it was wrong for Gemma.
+    private func caption(entry: CatalogEntry?, bounds: AppModel.SlotBounds?) -> String {
         guard model.loaded == nil else { return "Unload the model to change these settings." }
         guard let entry, let bounds else {
             return "Install a model to see what this machine can hold."
@@ -387,8 +393,8 @@ struct LoadSettingsView: View {
                 + "memory. This machine can hold up to \(bounds.maximum)."
         }
         return "\(name): about \(footprint) in memory, up to \(bounds.maximum) slots on this "
-            + "machine. More slots did not decode faster when measured: macOS already keeps "
-            + "the model in its own file cache, so this mostly buys a second copy."
+            + "machine. Each slot saves a copy when an expert is needed again. Whether that is "
+            + "faster depends on the model: the recommendation is what measured best."
     }
 }
 

@@ -31,6 +31,10 @@ public final class ExpertSlotCache: @unchecked Sendable {
         public var hits = 0
         public var misses = 0
         public var bytesRead = 0
+        /// Reads started ahead of need by `prefetch`. Counted apart from misses, and the
+        /// expert's later lookup counts as a hit if the read landed in time: the hit rate is
+        /// then what decoding found waiting, and these are what it cost to have it waiting.
+        public var prefetchReads = 0
 
         public var hitRate: Double {
             let total = hits + misses
@@ -88,7 +92,10 @@ public final class ExpertSlotCache: @unchecked Sendable {
     }
 
     /// Memory reserved by the cache once every layer is open.
-    public var reservedBytes: Int { model.layerCount * slotsPerLayer * slotBytes }
+    ///
+    /// Counted over the layers that have experts. A dense layer never opens a cache, since
+    /// nothing ever asks it for an expert.
+    public var reservedBytes: Int { model.expertLayerCount * slotsPerLayer * slotBytes }
 
     public func statisticsSnapshot() -> Statistics {
         lock.lock()
@@ -118,24 +125,7 @@ public final class ExpertSlotCache: @unchecked Sendable {
             throw CacheError.expertOutOfRange(expert)
         }
 
-        lock.lock()
-        let cache: LayerCache
-        if let existing = layers[layer] {
-            cache = existing
-        } else {
-            lock.unlock()
-            let opened = try LayerCache(
-                root: root, layer: layer, slotCount: slotsPerLayer,
-                slotBytes: slotBytes, device: device, bypassPageCache: bypassPageCache)
-            lock.lock()
-            if let raced = layers[layer] {
-                cache = raced
-            } else {
-                layers[layer] = opened
-                cache = opened
-            }
-        }
-        lock.unlock()
+        let cache = try openedCache(layer)
 
         let outcome = try cache.fetch(expert: expert, pin: pin)
         lock.lock()
@@ -171,6 +161,12 @@ public final class ExpertSlotCache: @unchecked Sendable {
     /// could pick as a victim a slot the other has just filled, and the GPU would then read
     /// the weights of an expert nobody asked for.
     public func load(layer: Int, experts: [Int]) throws {
+        // Pin what is already here, or on its way, before any miss chooses a victim. A
+        // prefetched expert enters at frequency 1, which makes it the first thing LFU would
+        // evict, and a parallel miss could take its slot in the instant before its own lookup
+        // pinned it: the read would have been wasted exactly when it was right.
+        cache(layer)?.pinPresent(experts: experts)
+
         guard experts.count > 1 else {
             if let single = experts.first {
                 _ = try expert(layer: layer, expert: single, pin: true)
@@ -187,6 +183,63 @@ public final class ExpertSlotCache: @unchecked Sendable {
             }
         }
         if let error = failure.value { throw error }
+    }
+
+    /// Starts reading `experts` for `layer` in the background, returning at once (D-029).
+    ///
+    /// Experts already present or being read are skipped. Nothing is pinned: a prefetched
+    /// expert that turns out not to be wanted is the first thing evicted. A later `load` of
+    /// the same expert waits for the read in flight instead of starting a second one.
+    public func prefetch(layer: Int, experts: [Int]) {
+        let layerCache: LayerCache
+        do {
+            layerCache = try openedCache(layer)
+        } catch {
+            return
+        }
+        for expert in experts where expert >= 0 && expert < model.expertCount {
+            guard !layerCache.isPresentOrLoading(expert: expert) else { continue }
+            prefetches.enter()
+            prefetchQueue.async { [self] in
+                defer { prefetches.leave() }
+                // A failed read is not reported here: the slot is left empty and the demand
+                // load that follows reads it again and reports the error where it matters.
+                guard let outcome = try? layerCache.fetch(expert: expert, pin: false),
+                    !outcome.wasHit
+                else { return }
+                lock.lock()
+                statistics.prefetchReads += 1
+                statistics.bytesRead += slotBytes
+                lock.unlock()
+            }
+        }
+    }
+
+    /// Waits for every prefetch started so far.
+    public func drainPrefetches() {
+        prefetches.wait()
+    }
+
+    private let prefetchQueue = DispatchQueue(
+        label: "hydra.expert-prefetch", qos: .userInitiated, attributes: .concurrent)
+    private let prefetches = DispatchGroup()
+
+    private func cache(_ layer: Int) -> LayerCache? {
+        lock.lock()
+        defer { lock.unlock() }
+        return layers[layer]
+    }
+
+    private func openedCache(_ layer: Int) throws -> LayerCache {
+        if let existing = cache(layer) { return existing }
+        let opened = try LayerCache(
+            root: root, layer: layer, slotCount: slotsPerLayer,
+            slotBytes: slotBytes, device: device, bypassPageCache: bypassPageCache)
+        lock.lock()
+        defer { lock.unlock() }
+        if let raced = layers[layer] { return raced }
+        layers[layer] = opened
+        return opened
     }
 
     /// Releases a layer's slots. To be called **only after** the command buffer referencing
@@ -225,6 +278,8 @@ public final class ExpertSlotCache: @unchecked Sendable {
     }
 
     public func closeAll() {
+        // A prefetch still reading would otherwise finish into a cache nobody can reach.
+        drainPrefetches()
         lock.lock()
         layers = Array(repeating: nil, count: model.layerCount)
         lock.unlock()
@@ -315,6 +370,22 @@ final class LayerCache: @unchecked Sendable {
             }
         }
         return best
+    }
+
+    func isPresentOrLoading(expert: Int) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return slots.contains { $0.expert == expert }
+    }
+
+    /// Pins the slots holding any of `experts`, read or still being read.
+    func pinPresent(experts: [Int]) {
+        let wanted = Set(experts)
+        condition.lock()
+        for index in slots.indices where wanted.contains(slots[index].expert) {
+            slots[index].pinned = true
+        }
+        condition.unlock()
     }
 
     func contains(expert: Int) -> Bool {
@@ -427,5 +498,39 @@ final class LayerCache: @unchecked Sendable {
     deinit {
         for slot in slots { free(slot.memory) }
         close(descriptor)
+    }
+}
+
+/// How often a guess at a layer's experts, made one layer early, named the experts that layer
+/// then chose (D-029).
+public struct ExpertPredictionStatistics: Sendable, Equatable {
+    /// Experts chosen, summed over every scored layer and token.
+    public var chosen = 0
+    /// Of those, the ones the guess had named.
+    public var foreseen = 0
+
+    /// Per rank of the guess, best first: how often the expert it put there was chosen.
+    public var rightByRank: [Int] = []
+    public var guesses = 0
+
+    public var accuracy: Double { chosen == 0 ? 0 : Double(foreseen) / Double(chosen) }
+
+    public func accuracy(ofRank rank: Int) -> Double {
+        guesses == 0 || rank >= rightByRank.count
+            ? 0 : Double(rightByRank[rank]) / Double(guesses)
+    }
+
+    public mutating func score(predicted: [Int], actual: [Int]) {
+        let guess = Set(predicted)
+        let chosenSet = Set(actual)
+        chosen += actual.count
+        foreseen += actual.filter(guess.contains).count
+        if rightByRank.count < predicted.count {
+            rightByRank += Array(repeating: 0, count: predicted.count - rightByRank.count)
+        }
+        for (rank, expert) in predicted.enumerated() where chosenSet.contains(expert) {
+            rightByRank[rank] += 1
+        }
+        guesses += 1
     }
 }

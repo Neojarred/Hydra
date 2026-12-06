@@ -90,9 +90,9 @@ struct QwenMixtureBlockTests {
             try context.wait(first)
 
             guard let second = context.commandQueue.makeCommandBuffer() else { return [] }
-            try block.encodeExperts(
+            try block.encodeExpertsAndCombine(
                 Array(repeating: one, count: count), scratch: scratch, in: second)
-            try block.encodeCombine(hidden: hidden, scratch: scratch, in: second)
+            try block.encodeResidual(hidden: hidden, scratch: scratch, in: second)
             context.commit(second)
             try context.wait(second)
             let out = hidden.contents().bindMemory(to: Float.self, capacity: hiddenSize)
@@ -189,9 +189,9 @@ struct QwenMixtureBlockTests {
 
             let selected = block.selectedExperts(scratch)
             guard let second = context.commandQueue.makeCommandBuffer() else { return }
-            try block.encodeExperts(
+            try block.encodeExpertsAndCombine(
                 selected.map { gpuExperts[$0] }, scratch: scratch, in: second)
-            try block.encodeCombine(hidden: hidden, scratch: scratch, in: second)
+            try block.encodeResidual(hidden: hidden, scratch: scratch, in: second)
             context.commit(second)
             try context.wait(second)
 

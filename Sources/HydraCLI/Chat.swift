@@ -61,7 +61,7 @@ enum Chat {
 
         let context = try MetalContext()
         let profile = context.hardwareProfile(memoryBandwidth: 94e9, diskBandwidth: 5.5e9)
-        let policy: ExpertCachePolicy = options.slotsPerLayer.map { .slotsPerLayer($0) } ?? .balanced
+        let policy: ExpertCachePolicy = options.slotsPerLayer.map { .slotsPerLayer($0) } ?? .recommended
         let budget = MemoryBudget(
             config: model, hardware: profile,
             contextLength: options.contextLength, policy: policy)
@@ -350,15 +350,37 @@ enum Chat {
 
         var generated = 0
         start = Date()
+        context.profiler.reset()
         var analysisShown = false
         var reasoningCharacters = 0
         var producedAnswer = false
 
         var rounds = 0
         var pendingCall: ToolCall?
+        // Speculative, as the application decodes (`step`): the runner verifies guesses in one
+        // pass and returns the tokens it accepted. Not with search, whose tool round appends to
+        // the cache where the turn stopped, and a batch can run past that point.
+        let speculates = !options.searches && options.searchFrom == nil
+            && ProcessInfo.processInfo.environment["HYDRA_NOSPEC"] == nil
+        let drafter = NGramDrafter()
+        var history = promptTokens
+        var queue: [Int] = []
         toolLoop: while true {
         while generated < options.tokenCount && !parser.isFinished {
-            let token = runner.sample(from: distribution, using: sampling)
+            let token: Int
+            if speculates {
+                if queue.isEmpty {
+                    let outcome = try runner.step(
+                        from: distribution, draft: drafter.propose(history: history),
+                        sampling: sampling)
+                    queue = outcome.tokens
+                    distribution = outcome.next
+                }
+                token = queue.removeFirst()
+                history.append(token)
+            } else {
+                token = runner.sample(from: distribution, using: sampling)
+            }
             generated += 1
 
             if options.dumpTokens {
@@ -399,7 +421,7 @@ enum Chat {
                 }
             }
             if parser.isFinished { break }
-            distribution = try runner.forward(token: token, needsLogits: true)
+            if !speculates { distribution = try runner.forward(token: token, needsLogits: true) }
         }
 
         // --- The tool round, exactly as the application runs it ---
@@ -504,12 +526,39 @@ enum Chat {
                 d.head * 1000,
                 (d.attentionAndRouter + d.expertIO + d.mixture + d.head) * 1000).utf8))
 
+        if KernelProfiler.enabled {
+            FileHandle.standardError.write(Data(("\n" + context.profiler.report(per: generated)).utf8))
+        }
         let stats = expertCache.statisticsSnapshot()
         FileHandle.standardError.write(Data(
             String(format:
                 "\n\n%d tokens in %.1f s (%.2f tok/s), cache hits %.0f %%, footprint %@\n",
                 generated, generationTime, Double(generated) / generationTime,
                 stats.hitRate * 100, mib(MemoryFootprint.current())).utf8))
+        if let qwen = runner as? Qwen35MoeRunner, qwen.speculationStatistics.steps > 0 {
+            let spec = qwen.speculationStatistics
+            FileHandle.standardError.write(Data(String(
+                format: "speculation: %d steps, %d verifications (%.0f ms each), "
+                    + "%d of %d guesses accepted (%.0f %%), drafting %.0f ms a step%@\n",
+                spec.steps, spec.verifications,
+                spec.verifications > 0 ? spec.verifySeconds / Double(spec.verifications) * 1000 : 0,
+                spec.accepted, spec.guessed, spec.acceptance * 100,
+                spec.draftSeconds / Double(spec.steps) * 1000,
+                qwen.drafter == nil ? " (n-gram guesses)" : " (MTP guesses)").utf8))
+        }
+        if let qwen = runner as? Qwen35MoeRunner {
+            let predicted = qwen.predictionStatistics
+            FileHandle.standardError.write(Data(
+                (qwen.prefetches
+                    ? String(format:
+                        "next-layer guess right %.0f %% of the time, %.1f prefetch reads a token\n",
+                        predicted.accuracy * 100,
+                        Double(stats.prefetchReads) / Double(max(generated, 1)))
+                        + "  by rank: " + (0..<predicted.rightByRank.count).map {
+                            String(format: "%.0f", predicted.accuracy(ofRank: $0) * 100)
+                        }.joined(separator: " ") + " %\n"
+                    : "prefetching off\n").utf8))
+        }
 
         if !options.showAnalysis && reasoningCharacters > 0 {
             let hidden = "  (\(reasoningCharacters) characters of reasoning "

@@ -86,6 +86,7 @@ public struct QwenAttentionBlock {
         keyCache: MTLBuffer, valueCache: MTLBuffer, sinks: MTLBuffer,
         position: Int, visibleStart: Int, visibleCount: Int, ringSize: Int,
         cos: MTLBuffer, sin: MTLBuffer,
+        indexer: ((MTLCommandBuffer) throws -> Qwen4Stack.Selection?)? = nil,
         in commandBuffer: MTLCommandBuffer
     ) throws {
         let hiddenSize = config.hiddenSize
@@ -93,20 +94,32 @@ public struct QwenAttentionBlock {
         let kvHeads = config.keyValueHeadCount
         let headDim = config.headDim
 
-        try encoder.rmsNorm(
-            input: hidden, inputOffset: 0,
-            scale: weights.inputNorm.buffer, scaleOffset: weights.inputNorm.offset,
-            output: scratch.normed, outputOffset: 0,
-            size: hiddenSize, eps: config.rmsNormEps, in: commandBuffer)
+        // Qwen 4: the hyper-connection wrote the input, and takes the output (D-030).
+        let hyperConnected = config.qwen4 != nil
+        if !hyperConnected {
+            try encoder.rmsNorm(
+                input: hidden, inputOffset: 0,
+                scale: weights.inputNorm.buffer, scaleOffset: weights.inputNorm.offset,
+                output: scratch.normed, outputOffset: 0,
+                size: hiddenSize, eps: config.rmsNormEps, in: commandBuffer)
+        }
 
-        // The query projection carries the gate with it, interleaved per head.
-        try encoder.encodeProjection(
-            weights.qProj, input: scratch.normed, inputOffset: 0,
-            output: scratch.combined, outputOffset: 0,
-            rows: config.queryProjectionRows, cols: hiddenSize, in: commandBuffer)
-        try encoder.qwenSplitQueryGate(
-            combined: scratch.combined, query: scratch.query, gate: scratch.gate,
-            heads: heads, headDim: headDim, in: commandBuffer)
+        if config.attentionOutputGate {
+            // The query projection carries the gate with it, interleaved per head.
+            try encoder.encodeProjection(
+                weights.qProj, input: scratch.normed, inputOffset: 0,
+                output: scratch.combined, outputOffset: 0,
+                rows: config.queryProjectionRows, cols: hiddenSize, in: commandBuffer)
+            try encoder.qwenSplitQueryGate(
+                combined: scratch.combined, query: scratch.query, gate: scratch.gate,
+                heads: heads, headDim: headDim, in: commandBuffer)
+        } else {
+            // Hy-MT3: no gate, so the projection is the query (D-028).
+            try encoder.encodeProjection(
+                weights.qProj, input: scratch.normed, inputOffset: 0,
+                output: scratch.query, outputOffset: 0,
+                rows: config.queryDim, cols: hiddenSize, in: commandBuffer)
+        }
 
         try encoder.encodeProjection(
             weights.kProj, input: scratch.normed, inputOffset: 0,
@@ -129,10 +142,10 @@ public struct QwenAttentionBlock {
 
         try encoder.applyRoPE(
             vector: scratch.query, vectorOffset: 0, cos: cos, sin: sin, tableOffset: 0,
-            heads: heads, headDim: headDim, in: commandBuffer)
+            heads: heads, headDim: headDim, rotaryDim: config.rotaryDim, in: commandBuffer)
         try encoder.applyRoPE(
             vector: scratch.key, vectorOffset: 0, cos: cos, sin: sin, tableOffset: 0,
-            heads: kvHeads, headDim: headDim, in: commandBuffer)
+            heads: kvHeads, headDim: headDim, rotaryDim: config.rotaryDim, in: commandBuffer)
 
         try encoder.writeKeyValue(
             key: scratch.key, keyOffset: 0, value: scratch.value, valueOffset: 0,
@@ -140,25 +153,39 @@ public struct QwenAttentionBlock {
             kvHeads: kvHeads, headDim: headDim, position: position, ringSize: ringSize,
             in: commandBuffer)
 
-        try encoder.attention(
-            query: scratch.query, queryOffset: 0,
-            keyCache: keyCache, valueCache: valueCache, sinks: sinks, sinksOffset: 0,
-            output: scratch.attended, outputOffset: 0,
-            qHeads: heads, kvHeads: kvHeads, headDim: headDim, keyCount: visibleCount,
-            ringSize: ringSize, startPosition: visibleStart,
-            // Not Gemma's 1.0: see the note on this type.
-            smScale: 1.0 / Float(headDim).squareRoot(), in: commandBuffer)
+        // Qwen 4's indexer, once the context outgrows its budget, picks the positions this
+        // query reads; below that it returns nothing and attention is dense.
+        if let selection = try indexer?(commandBuffer) {
+            try encoder.qwen4AttentionIndexed(
+                query: scratch.query, keyCache: keyCache, valueCache: valueCache,
+                positions: selection.positions, counts: selection.counts,
+                output: scratch.attended, tokens: 1, qHeads: heads, kvHeads: kvHeads,
+                headDim: headDim, maxPositions: selection.listWidth,
+                smScale: 1.0 / Float(headDim).squareRoot(), in: commandBuffer)
+        } else {
+            try encoder.attention(
+                query: scratch.query, queryOffset: 0,
+                keyCache: keyCache, valueCache: valueCache, sinks: sinks, sinksOffset: 0,
+                output: scratch.attended, outputOffset: 0,
+                qHeads: heads, kvHeads: kvHeads, headDim: headDim, keyCount: visibleCount,
+                ringSize: ringSize, startPosition: visibleStart,
+                // Not Gemma's 1.0: see the note on this type.
+                smScale: 1.0 / Float(headDim).squareRoot(), in: commandBuffer)
+        }
 
         // The gate multiplies what attention returned, not what it attended with.
-        try encoder.qwenApplyOutputGate(
-            output: scratch.attended, gate: scratch.gate, count: config.queryDim,
-            in: commandBuffer)
+        if config.attentionOutputGate {
+            try encoder.qwenApplyOutputGate(
+                output: scratch.attended, gate: scratch.gate, count: config.queryDim,
+                in: commandBuffer)
+        }
 
         try encoder.encodeProjection(
             weights.oProj, input: scratch.attended, inputOffset: 0,
             output: scratch.projected, outputOffset: 0,
             rows: hiddenSize, cols: config.queryDim, in: commandBuffer)
 
+        if hyperConnected { return }
         try encoder.addInPlace(
             target: hidden, targetOffset: 0, addend: scratch.projected, addendOffset: 0,
             size: hiddenSize, in: commandBuffer)

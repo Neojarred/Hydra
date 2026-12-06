@@ -373,6 +373,38 @@ struct QwenMultimodalPrefillTests {
         #expect(difference > 1e-6, "the image was ignored: changing it changed nothing")
     }
 
+    /// What follows an image prompt continues from the image's rotary positions.
+    ///
+    /// An image's six tokens here occupy three positions, so the text after it sits three
+    /// positions behind its cache slot. Inside the prompt that was always right; the token
+    /// decoded next, and the next turn's prompt, took the cache slot instead and landed three
+    /// positions further on (736 for a real 768-token picture). Feeding the same tokens as part
+    /// of the image prompt, or after it, must give the same answer.
+    @Test("Decoding and a later turn after an image use the image's positions",
+          arguments: [[6], [6, 7, 8]])
+    func positionsContinueAfterAnImage(after: [Int]) async throws {
+        let root = try fixture.temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installed = try await fixture.install(at: root, config: config)
+
+        let values = (0..<(6 * config.hiddenSize)).map { Float($0 % 13) * 0.01 - 0.05 }
+        func prompt(_ tail: [Int]) -> [Qwen35MoeRunner.PromptElement] {
+            [.text([1, 2, 3]), .image(embeddings: values, frames: 1, height: 2, width: 3),
+             .text([4, 5] + tail)]
+        }
+
+        let whole = Array(try makeRunner(at: installed).prefill(elements: prompt(after)))
+
+        let split = try makeRunner(at: installed)
+        try split.prefill(elements: prompt([]))
+        let continued = after.count == 1
+            ? Array(try split.forward(token: after[0]))
+            : Array(try split.prefill(tokens: after))
+
+        let worst = zip(whole, continued).map { abs($0 - $1) }.max() ?? .infinity
+        #expect(worst < 2e-3, "the continuation differs by \(worst)")
+    }
+
     /// An image straddling a chunk boundary is the normal case, not an edge one.
     ///
     /// A chunk is 512 tokens in production and an image is a thousand, so every real image is

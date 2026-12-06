@@ -233,7 +233,7 @@ kernel void qwen_gated_rms_norm_heads(
     device const ushort *weight [[buffer(1)]],  // BF16, [dim], shared by every head
     device const float  *gate   [[buffer(2)]],  // [heads][dim]
     device float        *out    [[buffer(3)]],  // [heads][dim]
-    constant uint2      &dims   [[buffer(4)]],  // (heads, dim)
+    constant uint4      &dims   [[buffer(4)]],  // (heads, dim, sigmoid, _)
     constant float      &eps    [[buffer(5)]],
     uint head      [[threadgroup_position_in_grid]],
     uint lane      [[thread_position_in_threadgroup]],
@@ -265,7 +265,9 @@ kernel void qwen_gated_rms_norm_heads(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = lane; i < dim; i += laneCount) {
-        const float gated = g[i] / (1.0f + exp(-g[i]));   // silu
+        // SiLU for Qwen 3.6; a plain sigmoid for Qwen 4 (`output_gate_type: sigmoid`, D-030).
+        const float gated = dims.z != 0u
+            ? 1.0f / (1.0f + exp(-g[i])) : g[i] / (1.0f + exp(-g[i]));
         o[i] = bf16_to_float(weight[i]) * (x[i] * inverse) * gated;
     }
 }
@@ -331,6 +333,10 @@ kernel void qwen_delta_rule_chunk(
     constant uint4      &dims     [[buffer(7)]],  // (valueHeads, keyHeads, keyDim, valueDim)
     constant uint       &tokens   [[buffer(8)]],
     constant float      &eps      [[buffer(9)]],
+    // The state after each token but the last, for a verification that may stop early:
+    // `[tokens - 1][valueHeads][keyDim][valueDim]`. Written only when `snapshotting`.
+    device float        *snapshots    [[buffer(10)]],
+    constant uint       &snapshotting [[buffer(11)]],
     uint head      [[threadgroup_position_in_grid]],
     uint lane      [[thread_position_in_threadgroup]],
     uint laneCount [[threads_per_threadgroup]])
@@ -394,6 +400,8 @@ kernel void qwen_delta_rule_chunk(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        const bool snap = snapshotting != 0u && t + 1u < tokens;
+        device float *T = snapshots + ((ulong)t * valueHeads + head) * keyDim * valueDim;
         if (lane < valueDim) {
             const uint j = lane;
             const float g = decay;
@@ -409,6 +417,7 @@ kernel void qwen_delta_rule_chunk(
                 const ulong at = (ulong)i * valueDim + j;
                 const float updated = S[at] * g + (k[i] * kScale) * delta;
                 S[at] = updated;
+                if (snap) { T[at] = updated; }
                 result += updated * (q[i] * qScale);
             }
             out[(ulong)t * valueSpan + head * valueDim + j] = result;
@@ -436,6 +445,10 @@ kernel void qwen_causal_conv_chunk(
     device float        *out    [[buffer(4)]],  // [tokens][convDim]
     constant uint3      &dims   [[buffer(5)]],  // (convDim, kernel, hasBias)
     constant uint       &tokens [[buffer(6)]],
+    // The window after each token but the last, `[tokens - 1][kernel - 1][convDim]`, written
+    // only when `snapshotting`: what a verification that stops early restores.
+    device float        *snapshots    [[buffer(7)]],
+    constant uint       &snapshotting [[buffer(8)]],
     uint channel [[thread_position_in_grid]])
 {
     const uint convDim = dims.x;
@@ -466,6 +479,11 @@ kernel void qwen_causal_conv_chunk(
 
         for (uint i = 0; i + 2u < kernelSize; ++i) { history[i] = history[i + 1u]; }
         if (kernelSize > 1u) { history[kernelSize - 2u] = current; }
+        if (snapshotting != 0u && t + 1u < tokens) {
+            for (uint i = 0; i + 1u < kernelSize; ++i) {
+                snapshots[((ulong)t * (kernelSize - 1u) + i) * convDim + channel] = history[i];
+            }
+        }
     }
 
     for (uint i = 0; i + 1u < kernelSize; ++i) {

@@ -13,6 +13,9 @@ public enum DestinationFile: Sendable, Hashable {
     /// every token and are prefaulted at load. Putting it in `resident.bin` would wire down a
     /// gigabyte for text-only conversations, which is the opposite of the whole design.
     case vision
+    /// Qwen 4's n-gram tables (D-030): 11.5 GB read sixteen rows a token, so they are mapped
+    /// and paged in on demand rather than held resident.
+    case engram
 
     public var path: String {
         switch self {
@@ -20,6 +23,7 @@ public enum DestinationFile: Sendable, Hashable {
         case .embedding: return "embed.bin"
         case .expertLayer(let i): return String(format: "experts/layer_%02d.bin", i)
         case .vision: return "vision.bin"
+        case .engram: return "engram.bin"
         }
     }
 }

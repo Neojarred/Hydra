@@ -91,18 +91,13 @@ func inspect(path: String) throws {
 
 /// Computes and checks the repack plan without downloading a single weight.
 func plan(repo: String, model: any ModelDescriptor) async throws {
-    let client = HuggingFaceClient()
-    print("reading \(repo)'s index…")
-    let index = try await client.fetchIndex(repo: repo)
+    print("reading \(localSource?.path ?? repo)'s index and headers…")
+    let (index, headers) = try await readCheckpoint(repo: repo)
     print("  \(index.weightMap.count) tensors, \(index.shards.count) shards, "
         + "declared total \(index.totalSize?.formatted() ?? "n/a") B")
-
-    print("reading the headers (\(index.shards.count) bounded requests)…")
-    var headers: [String: SafetensorsHeader] = [:]
     var headerBytes = 0
     for shard in index.shards.sorted() {
-        let h = try await client.fetchHeader(repo: repo, file: shard)
-        headers[shard] = h
+        guard let h = headers[shard] else { continue }
         headerBytes += h.headerByteCount
         print("  \(pad(shard, 40)) \(h.tensors.count) tensors, header \(h.headerByteCount) B")
     }
@@ -145,12 +140,8 @@ func install(
     repo: String, model: any ModelDescriptor, slug: String, into directory: URL
 ) async throws {
     let client = HuggingFaceClient()
-    print("source: \(repo)")
-    let index = try await client.fetchIndex(repo: repo)
-    var headers: [String: SafetensorsHeader] = [:]
-    for shard in index.shards.sorted() {
-        headers[shard] = try await client.fetchHeader(repo: repo, file: shard)
-    }
+    print("source: \(localSource?.path ?? repo)")
+    let (index, headers) = try await readCheckpoint(repo: repo)
     let plan = try RepackPlanFactory.plan(
         for: model, weightMap: index.weightMap, headers: headers)
 
@@ -184,9 +175,18 @@ func install(
     }
 
     let installer = TokenizerInstaller(client: client, repo: repo)
+    let local = localSource
+    let source: any ByteRangeSource = local.map { LocalDirectorySource(root: $0) }
+        ?? HuggingFaceSource(client: client, repo: repo)
     let repacker = StreamingRepacker(
-        plan: plan, source: HuggingFaceSource(client: client, repo: repo),
-        auxiliary: { partial in _ = try await installer.install(into: partial) })
+        plan: plan, source: source,
+        auxiliary: { partial in
+            if let local {
+                _ = try TokenizerInstaller.installLocal(from: local, into: partial)
+            } else {
+                _ = try await installer.install(into: partial)
+            }
+        })
     print("installing to \(destination.path)")
     print("\(plan.spans.count) contiguous regions, the response is consumed as it streams,")
     print("the checkpoint never exists in memory\n")
@@ -386,7 +386,41 @@ let modelTable: [(aliases: [String], model: any ModelDescriptor, repo: String, i
     (["qwen-q8", "qwen-3-6-35b-a3b-q8"],
      Qwen35MoeConfig.a3bQ8, "lmstudio-community/Qwen3.6-35B-A3B-MLX-8bit",
      "qwen-3-6-35b-a3b-q8"),
+    (["hy-mt3", "hy-mt3-q6", "hy-mt3-30b-a3b-q6"],
+     Qwen35MoeConfig.hyMT3Q6, "netprojects/Hy-MT3-30B-A3B-MLX-6bit", "hy-mt3-30b-a3b-q6"),
+    (["qwen4", "qwen-4", "qwen4-q4", "qwen-4-35b-a3b-q4"],
+     Qwen35MoeConfig.qwen4A3BQ4, "unsloth/Qwen4-35B-A3B-MLX-4bit", "qwen-4-35b-a3b-q4"),
 ]
+
+/// A checkpoint already on disk, named by `HYDRA_LOCAL_SOURCE`, in place of the repository.
+///
+/// `plan` and `install` read the index, the headers and the bytes from there instead of over
+/// the network. The bytes are the repository's own, downloaded beforehand, so the plan and
+/// the installation are the ones the network path would produce.
+nonisolated var localSource: URL? {
+    ProcessInfo.processInfo.environment["HYDRA_LOCAL_SOURCE"].map { URL(fileURLWithPath: $0) }
+}
+
+func readCheckpoint(
+    repo: String
+) async throws -> (index: SafetensorsIndex, headers: [String: SafetensorsHeader]) {
+    if let root = localSource {
+        let index = try SafetensorsIndex(
+            json: Data(contentsOf: root.appending(path: "model.safetensors.index.json")))
+        var headers: [String: SafetensorsHeader] = [:]
+        for shard in index.shards.sorted() {
+            headers[shard] = try SafetensorsHeader.read(contentsOf: root.appending(path: shard))
+        }
+        return (index, headers)
+    }
+    let client = HuggingFaceClient()
+    let index = try await client.fetchIndex(repo: repo)
+    var headers: [String: SafetensorsHeader] = [:]
+    for shard in index.shards.sorted() {
+        headers[shard] = try await client.fetchHeader(repo: repo, file: shard)
+    }
+    return (index, headers)
+}
 
 let modelNames: Set<String> = Set(modelTable.flatMap(\.aliases))
 
@@ -477,6 +511,76 @@ do {
             root: try defaultModelDirectory().appending(path: "\(chatSlug).hydra"),
             prompt: promptText, options: options)
 
+    case "translate":
+        // hydra translate [hy-mt3] --to <language> [--term source=target]... [text...]
+        //
+        // Hy-MT3's own request template around the text, then the ordinary chat path: the
+        // same runner, decode loop and sampling defaults as `chat`. Text comes from the
+        // arguments, or from standard input when there are none, so a file can be piped in.
+        var options = Chat.Options()
+        options.tokenCount = 2048
+        var which = "hy-mt3"
+        var target: HyMT3Prompt.Language?
+        var terms: [HyMT3Prompt.Term] = []
+        var textParts: [String] = []
+        var index = 1
+        while index < args.count {
+            switch args[index] {
+            case let name where modelNames.contains(name):
+                which = name
+            case "--to":
+                index += 1
+                guard index < args.count, let language = HyMT3Prompt.language(named: args[index])
+                else {
+                    let known = HyMT3Prompt.languages.map(\.code).joined(separator: ", ")
+                    FileHandle.standardError.write(Data(
+                        "error: unknown language. Codes: \(known)\n".utf8))
+                    exit(2)
+                }
+                target = language
+            case "--term":
+                index += 1
+                let pair = args[index].split(separator: "=", maxSplits: 1).map(String.init)
+                guard pair.count == 2 else {
+                    FileHandle.standardError.write(Data("error: --term wants source=target\n".utf8))
+                    exit(2)
+                }
+                terms.append(HyMT3Prompt.Term(source: pair[0], target: pair[1]))
+            case "--tokens": index += 1; options.tokenCount = Int(args[index]) ?? 2048
+            case "--slots": index += 1; options.slotsPerLayer = Int(args[index])
+            case "--context": index += 1; options.contextLength = Int(args[index]) ?? 4096
+            case "--temperature": index += 1; options.temperature = Float(args[index])
+            case "--seed": index += 1; options.seed = UInt64(args[index]) ?? 0x5EED_1234
+            case "--dump-tokens": options.dumpTokens = true
+            default: textParts.append(args[index])
+            }
+            index += 1
+        }
+        guard let target else {
+            print("usage: hydra translate [hy-mt3] --to <language> [--term source=target]... [text]")
+            exit(2)
+        }
+        let (translator, _, translatorSlug) = modelNamed(which)
+        guard translator.architecture.isTranslator else {
+            FileHandle.standardError.write(Data(
+                "error: \(translator.name) is not a translation model; use hy-mt3\n".utf8))
+            exit(2)
+        }
+        var text = textParts.joined(separator: " ")
+        if text.isEmpty {
+            text = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else {
+            print("nothing to translate")
+            exit(2)
+        }
+        try await Chat.run(
+            model: translator,
+            root: try defaultModelDirectory().appending(path: "\(translatorSlug).hydra"),
+            prompt: HyMT3Prompt.request(text: text, into: target, terms: terms),
+            options: options)
+
     case "weights":
         let (wModel, _, wSlug) = modelNamed(args.count > 1 ? args[1] : nil)
         try Weights.run(
@@ -526,6 +630,9 @@ do {
             root: try defaultModelDirectory().appending(path: "\(slug).hydra"),
             contextLength: 4096, tokenCount: tokens, slotsPerLayer: slots)
 
+    case "bench-gemv" where args.count > 1 && args[1] == "hy":
+        try BenchGEMV.runHy()
+
     case "bench-gemv":
         try BenchGEMV.run(config: Gemma4MLXConfig.a4b)
         try BenchGEMV.runLayer(config: Gemma4MLXConfig.a4b)
@@ -574,6 +681,27 @@ do {
             tokensPerSample: args.count > 5 ? (Int(args[5]) ?? 4) : 4,
             comparing: BenchLongDecode.Arm(rawValue: args.count > 3 ? args[3] : "grouping")
                 ?? .grouping)
+
+    case "install-mtp":
+        // Qwen 4's multi-token prediction layer, into an installed model's `mtp` folder.
+        let (_, _, mtpSlug) = modelNamed(args.count > 1 ? args[1] : "qwen4")
+        let root = try defaultModelDirectory().appending(path: "\(mtpSlug).hydra")
+        let throttle = Throttle(every: 0.5)
+        let started = Date()
+        try await Qwen4MTPInstaller().install(into: root) { done, total in
+            guard throttle.ready() else { return }
+            FileHandle.standardError.write(Data(String(
+                format: "\r  %5.1f %%  %@ of %@", Double(done) / Double(total) * 100,
+                mib(done), mib(total)).utf8))
+        }
+        print(String(format: "\n  ✔ MTP installed in %.0f s: %@", Date().timeIntervalSince(started),
+            root.appending(path: Qwen4MTPInstaller.folder).path))
+
+    case "bench-verify":
+        let (verifyModel, _, verifySlug) = modelNamed(args.count > 1 ? args[1] : "qwen4")
+        try BenchVerify.run(
+            model: verifyModel,
+            root: try defaultModelDirectory().appending(path: "\(verifySlug).hydra"))
 
     case "bench-delta":
         let which = args.count > 1 ? args[1] : "qwen-q4"
@@ -702,6 +830,11 @@ do {
                   --search (writes a query, searches, answers from the results)
                   --search-from FILE replays a recorded response: no network, no
                   query pass, so two prompts can be compared on a fixed input
+              translate [hy-mt3] --to LANG [text]  Hy-MT3's own request template, then chat
+                  --to takes a code or English name (el, Greek, zh, ja, …)
+                  --term SOURCE=TARGET (repeatable) fixes a rendering
+                  --tokens N --slots N --context N --temperature F --seed N
+                  reads standard input when no text is given
               vision [model] [images…]  the installed tower, and what an image costs
               weights [model]           resident tensors as the runtime resolves them
               logits [model] <text> [--top N] [--raw] [--trace]
@@ -714,7 +847,7 @@ do {
                   --save FILE records the provider's answer, for replay
                   needs TAVILY_API_KEY in the environment
 
-            [model] is 20b, 120b, gemma, gemma-q4, qwen-q4 or qwen-q8. `install` and
+            [model] is 20b, 120b, gemma, gemma-q4, qwen-q4, qwen-q8 or hy-mt3. `install` and
             `chat` accept all of them; the
             measurement commands above them are written against GPT-OSS's tensors and
             take 20b or 120b only.

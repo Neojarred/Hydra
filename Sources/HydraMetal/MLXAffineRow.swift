@@ -24,31 +24,35 @@ public enum MLXAffineRow {
         words: Int, scales: Int, biases: Int, bits: Int, groupSize: Int
     ) {
         precondition(destination.count == layout.cols)
-        let perWord = layout.valuesPerWord
-        let mask = UInt32((1 << bits) - 1)
+        let mask = UInt64((1 << bits) - 1)
         let wordBase = words + index * layout.wordsPerRow * 4
         let groupBase = scales + index * layout.groupsPerRow * 2
         let biasBase = biases + index * layout.groupsPerRow * 2
 
-        for word in 0..<layout.wordsPerRow {
-            let packed = UInt32(
-                littleEndian: bytes.loadUnaligned(
-                    fromByteOffset: wordBase + word * 4, as: UInt32.self))
-            for slot in 0..<perWord {
-                let column = word * perWord + slot
-                // The last word of a row can run past the columns when the width is not a
-                // multiple of the packing, and writing those would be out of bounds.
-                if column >= layout.cols { break }
-                let group = column / groupSize
-                let scale = BF16.toFloat(
-                    UInt16(littleEndian: bytes.loadUnaligned(
-                        fromByteOffset: groupBase + group * 2, as: UInt16.self)))
-                let bias = BF16.toFloat(
-                    UInt16(littleEndian: bytes.loadUnaligned(
-                        fromByteOffset: biasBase + group * 2, as: UInt16.self)))
-                let q = Float((packed >> UInt32(slot * bits)) & mask)
-                destination[column] = q * scale + bias
-            }
+        func word(_ i: Int) -> UInt64 {
+            // The word past the end of the row is only ever read for its zero high bits, and
+            // only when a value ends exactly on the boundary; never load it.
+            guard i < layout.wordsPerRow else { return 0 }
+            return UInt64(UInt32(littleEndian: bytes.loadUnaligned(
+                fromByteOffset: wordBase + i * 4, as: UInt32.self)))
+        }
+
+        // One rule for every width: value `c` starts at bit `c · bits` of the row's bit stream.
+        // At 4 and 8 bits no value straddles a word and this is the per-word unpacking it
+        // always was; at 6 bits one value in sixteen spans two words, and reading the pair as
+        // one 64-bit quantity is what makes that case not a case.
+        for column in 0..<layout.cols {
+            let bit = column * bits
+            let pair = word(bit >> 5) | (word((bit >> 5) + 1) << 32)
+            let q = Float((pair >> UInt64(bit & 31)) & mask)
+            let group = column / groupSize
+            let scale = BF16.toFloat(
+                UInt16(littleEndian: bytes.loadUnaligned(
+                    fromByteOffset: groupBase + group * 2, as: UInt16.self)))
+            let bias = BF16.toFloat(
+                UInt16(littleEndian: bytes.loadUnaligned(
+                    fromByteOffset: biasBase + group * 2, as: UInt16.self)))
+            destination[column] = q * scale + bias
         }
     }
 }

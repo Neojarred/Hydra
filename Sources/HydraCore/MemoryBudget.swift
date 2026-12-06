@@ -46,24 +46,18 @@ public enum ExpertCachePolicy: Sendable, Equatable {
     /// project's thesis.
     case minimal
 
-    /// **Twice the minimum, which is where the throughput is.**
+    /// **The model's own measured preference, never more than half of what the machine has.**
     ///
-    /// The default for the app and the CLI, and the only cache policy chosen by measurement
-    /// rather than by principle. Interleaved runs on Gemma 4 at 4 bits, median of three:
+    /// The default for the app and the CLI. It was "twice the minimum" for every model, on a
+    /// measurement of Gemma alone between 8 and 32 slots. Measured again across 8 to 128
+    /// (M-079), the two models disagree in sign: Gemma wants a quarter of its pool, Qwen 3.6
+    /// wants the minimum, and Qwen 4, which speculates, wants 32 (M-083). So the number belongs
+    /// to the model, `preferredSlotsPerLayer`.
     ///
-    /// | slots | tok/s |
-    /// | ---: | ---: |
-    /// | 8 (minimum) | 6.90 |
-    /// | **16** | **7.90** |
-    /// | 32 | 7.32 |
-    ///
-    /// Fourteen per cent for about 800 MB, and it stops paying above that: a larger pool
-    /// evicts less but costs more to hold and to search. TurboFieldfare settled on sixteen
-    /// independently, which is some assurance this is the shape of the curve rather than an
-    /// artefact of one machine.
-    ///
-    /// `minimal` remains what demonstrates the thesis; this is what people should run.
-    case balanced
+    /// The cap is half the room left once the weights, the KV cache and the scratch are paid
+    /// for. It does not bind on a 24 GiB machine; on a smaller one it keeps the cache from
+    /// taking the memory the page cache and everything else need.
+    case recommended
 
     /// A slot count per layer, imposed.
     case slotsPerLayer(Int)
@@ -134,9 +128,14 @@ public struct MemoryBudget: Sendable {
 
     /// The most slots the hardware ceiling allows.
     public var ceilingSlotsPerLayer: Int {
+        min(config.expertCount, roomSlotsPerLayer)
+    }
+
+    /// The slots the free room would hold, before the pool size bounds them.
+    private var roomSlotsPerLayer: Int {
         let free = hardware.metalWorkingSetCeiling - fixedBytes
         guard free > 0 else { return 0 }
-        return min(config.expertCount, free / config.expertSlotBytes / config.layerCount)
+        return free / config.expertSlotBytes / config.expertLayerCount
     }
 
     /// The slots actually retained: the policy applied, then bounded by the hardware.
@@ -145,13 +144,13 @@ public struct MemoryBudget: Sendable {
         switch policy {
         case .minimal:
             requested = minimumSlotsPerLayer
-        case .balanced:
-            requested = 2 * minimumSlotsPerLayer
+        case .recommended:
+            requested = min(config.preferredSlotsPerLayer, roomSlotsPerLayer / 2)
         case .slotsPerLayer(let n):
             requested = n
         case .memoryTarget(let target):
             let free = target - fixedBytes
-            requested = free <= 0 ? 0 : free / config.expertSlotBytes / config.layerCount
+            requested = free <= 0 ? 0 : free / config.expertSlotBytes / config.expertLayerCount
         case .maximize:
             requested = config.expertCount
         }
@@ -159,7 +158,7 @@ public struct MemoryBudget: Sendable {
     }
 
     public var expertCacheBytes: Int {
-        expertSlotsPerLayer * config.layerCount * config.expertSlotBytes
+        expertSlotsPerLayer * config.expertLayerCount * config.expertSlotBytes
     }
 
     /// The process's total memory footprint, excluding the system file cache.
@@ -167,7 +166,7 @@ public struct MemoryBudget: Sendable {
 
     /// The floor footprint reachable for this model and this context.
     public var minimumFootprintBytes: Int {
-        fixedBytes + minimumSlotsPerLayer * config.layerCount * config.expertSlotBytes
+        fixedBytes + minimumSlotsPerLayer * config.expertLayerCount * config.expertSlotBytes
     }
 
     /// True if the model does not fit, even at the strict minimum.

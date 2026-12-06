@@ -48,7 +48,7 @@ struct MLXAffineKernelTests {
     /// Token counts are chosen around the tile of eight: below it, exactly it, one past it,
     /// and a realistic chunk.
     @Test("The batched projection is bit-identical to the per-token one",
-        arguments: [(4, 128, 256), (8, 96, 192)], [1, 5, 8, 9, 17, 128])
+        arguments: [(4, 128, 256), (5, 96, 512), (6, 96, 256), (8, 96, 192)], [1, 5, 8, 9, 17, 128])
     func batchedMatchesPerToken(shape: (Int, Int, Int), tokens: Int) throws {
         let context = try makeContext()
         let encoder = ForwardEncoder(context: context)
@@ -130,8 +130,7 @@ struct MLXAffineKernelTests {
             return state >> 33
         }
 
-        let perWord = 32 / bits
-        let wordsPerRow = cols / perWord
+        let wordsPerRow = cols * bits / 32
         let groupsPerRow = cols / groupSize
 
         var words: [UInt32] = []
@@ -217,6 +216,49 @@ struct MLXAffineKernelTests {
     func eightBitMatches() throws {
         try check(bits: 8, rows: 32, cols: 2816, groupSize: 64, seed: 0x8B1, tolerance: 1e-4)
         try check(bits: 8, rows: 16, cols: 704, groupSize: 64, seed: 0xC0F, tolerance: 1e-4)
+    }
+
+    /// Hy-MT3 stores everything but its router at 6 bits, which is the first width where a value
+    /// can straddle two words. Shapes are Hy-MT3's: an expert's gate and down projections,
+    /// and the dense layer's down projection, whose 6912 columns are 108 groups.
+    @Test("6-bit matches the oracle at Hy-MT3's shapes")
+    func sixBitMatches() throws {
+        try check(bits: 6, rows: 32, cols: 2048, groupSize: 64, seed: 0x6B1, tolerance: 1e-4)
+        try check(bits: 6, rows: 24, cols: 768, groupSize: 64, seed: 0x6B2, tolerance: 1e-4)
+        try check(bits: 6, rows: 9, cols: 6912, groupSize: 64, seed: 0x6B3, tolerance: 1e-4)
+    }
+
+    /// Qwen 4 stores its experts' down projections at 5 bits, the second width where values
+    /// straddle words. Shapes are Qwen 4's: an expert's down projection (512 columns) and a
+    /// row long enough to exercise several units a lane.
+    @Test("5-bit matches the oracle at Qwen 4's shapes")
+    func fiveBitMatches() throws {
+        try check(bits: 5, rows: 32, cols: 512, groupSize: 64, seed: 0x5B1, tolerance: 1e-4)
+        try check(bits: 5, rows: 9, cols: 2048, groupSize: 64, seed: 0x5B2, tolerance: 1e-4)
+    }
+
+    @Test("The 5-bit stream reads straddling values")
+    func fiveBitStream() {
+        // Values 0...31 packed as a little-endian 5-bit stream: 160 bits, five words.
+        var words = [UInt32](repeating: 0, count: 5)
+        for v in 0..<32 {
+            let value = UInt64((v * 7 + 3) & 31), bit = v * 5
+            let wide = value << UInt64(bit % 32)
+            words[bit / 32] |= UInt32(truncatingIfNeeded: wide)
+            if bit / 32 + 1 < 5 { words[bit / 32 + 1] |= UInt32(truncatingIfNeeded: wide >> 32) }
+        }
+        #expect(MLXAffine.unpack(words: words, bits: 5) == (0..<32).map { ($0 * 7 + 3) & 31 })
+    }
+
+    /// The oracle itself at 6 bits, against values placed by hand: it is what the kernel is
+    /// checked against, so it gets checked against something that is not code.
+    @Test("The 6-bit stream reads straddling values")
+    func sixBitStream() {
+        // Values 0...15 packed as a little-endian 6-bit stream: 96 bits, three words.
+        var stream: UInt128 = 0
+        for v in 0..<16 { stream |= UInt128(v * 3 + 1) << UInt128(v * 6) }
+        let words = (0..<3).map { UInt32(truncatingIfNeeded: stream >> UInt128($0 * 32)) }
+        #expect(MLXAffine.unpack(words: words, bits: 6) == (0..<16).map { $0 * 3 + 1 })
     }
 
     /// The bias is not decoration. Zeroing it must change the answer, or the kernel is

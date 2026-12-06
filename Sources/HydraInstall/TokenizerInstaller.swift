@@ -72,6 +72,29 @@ public struct TokenizerInstaller: Sendable {
     /// The architecture is required, not inferred from the files: a vocabulary does not record
     /// how it is meant to be keyed, and reading Gemma's with GPT-OSS's conventions produces a
     /// tokenizer that works, encodes every string, and is wrong.
+    /// The same files, copied from a checkpoint already on disk (`HYDRA_LOCAL_SOURCE`).
+    @discardableResult
+    public static func installLocal(from source: URL, into root: URL) throws -> Int {
+        let directory = root.appending(path: "tokenizer")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var written = 0
+        for name in files {
+            let from = source.appending(path: name)
+            guard FileManager.default.fileExists(atPath: from.path) else {
+                if requiredFiles.contains(name) { throw InstallError.requiredFileMissing(name) }
+                continue
+            }
+            let to = directory.appending(path: name)
+            try? FileManager.default.removeItem(at: to)
+            try FileManager.default.copyItem(at: from, to: to)
+            written += 1
+        }
+        try TokenizerFile.compile(
+            jsonAt: directory.appending(path: "tokenizer.json"),
+            to: directory.appending(path: TokenizerFile.compactFileName))
+        return written
+    }
+
     public static func load(
         from root: URL, architecture: ModelArchitecture
     ) throws -> BPETokenizer {

@@ -232,6 +232,8 @@ kernel void rope_apply_batch(
     const uint headDim = dims.y;
     const uint tokens = dims.z;
     const uint halfDim = headDim / 2u;
+    // Whole-head only: GPT-OSS's prefill. Qwen's partial rotary goes through
+    // `rope_apply_batched`.
     if (gid >= tokens * heads * halfDim) { return; }
 
     const uint perToken = heads * halfDim;
@@ -435,26 +437,15 @@ kernel void router_topk_batch(
     uint token [[threadgroup_position_in_grid]],
     uint lane  [[thread_position_in_threadgroup]])
 {
-    if (lane != 0 || token >= dims.z) { return; }
+    if (lane >= 32u || token >= dims.z) { return; }
     const uint expertCount = dims.x;
     const uint topK = min(dims.y, 8u);
     device const float *row = logits + token * expertCount;
 
     float chosenValues[8];
     uint chosenIndices[8];
-
-    for (uint k = 0; k < topK; ++k) {
-        float best = -INFINITY;
-        uint bestIndex = 0;
-        for (uint e = 0; e < expertCount; ++e) {
-            bool taken = false;
-            for (uint j = 0; j < k; ++j) { taken = taken || (chosenIndices[j] == e); }
-            if (taken) { continue; }
-            if (row[e] > best) { best = row[e]; bestIndex = e; }
-        }
-        chosenValues[k] = best;
-        chosenIndices[k] = bestIndex;
-    }
+    simd_select_topk(row, expertCount, topK, lane, chosenValues, chosenIndices);
+    if (lane != 0u) { return; }
 
     float peak = chosenValues[0];
     for (uint k = 1; k < topK; ++k) { peak = max(peak, chosenValues[k]); }

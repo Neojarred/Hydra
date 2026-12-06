@@ -67,14 +67,14 @@ public struct ForwardEncoder: Sendable {
         public var total: Int { snapshot().values.reduce(0, +) }
     }
 
-    private func encode(
+    func encode(
         _ function: String, in commandBuffer: MTLCommandBuffer,
         threadgroups: Int, threadsPerThreadgroup: Int,
         _ configure: (MTLComputeCommandEncoder) -> Void
     ) throws {
         Self.dispatchCounter.record(function, threadgroups: threadgroups)
         let pipeline = try context.pipeline(function)
-        let encoder = try context.sharedEncoder(for: commandBuffer)
+        let encoder = try context.encoder(for: commandBuffer, name: function)
         encoder.setComputePipelineState(pipeline)
         configure(encoder)
         encoder.dispatchThreadgroups(
@@ -89,7 +89,7 @@ public struct ForwardEncoder: Sendable {
         (try? context.pipeline(function))?.maxTotalThreadsPerThreadgroup ?? 1024
     }
 
-    private func encodeLinear(
+    func encodeLinear(
         _ function: String, in commandBuffer: MTLCommandBuffer, elements: Int,
         _ configure: (MTLComputeCommandEncoder) -> Void
     ) throws {
@@ -99,7 +99,7 @@ public struct ForwardEncoder: Sendable {
             function,
             threadgroups: max(1, elements / max(1, pipelineWidth(function))))
         let pipeline = try context.pipeline(function)
-        let encoder = try context.sharedEncoder(for: commandBuffer)
+        let encoder = try context.encoder(for: commandBuffer, name: function)
         encoder.setComputePipelineState(pipeline)
         configure(encoder)
         encoder.dispatchThreads(
@@ -269,7 +269,7 @@ public struct ForwardEncoder: Sendable {
             "the router kernel selects at most \(Self.maxRouterTopK) experts, asked \(topK)")
         var dims = SIMD2<UInt32>(UInt32(expertCount), UInt32(topK))
         try encode(
-            "gemma_router_topk", in: commandBuffer, threadgroups: 1, threadsPerThreadgroup: 1
+            "gemma_router_topk", in: commandBuffer, threadgroups: 1, threadsPerThreadgroup: 32
         ) {
             $0.setBuffer(logits, offset: logitsOffset, index: 0)
             $0.setBuffer(perExpertScale, offset: perExpertScaleOffset, index: 1)
@@ -339,17 +339,32 @@ public struct ForwardEncoder: Sendable {
         // One simdgroup a row, eight rows a threadgroup: the reduction becomes a single
         // `simd_sum` with no barrier, and the threadgroup count drops eightfold.
         // Specialized per width: see the kernel's own note.
-        guard bits == 4 || bits == 8 else {
+        guard bits == 4 || bits == 5 || bits == 6 || bits == 8 else {
             throw MetalContext.ContextError.functionMissing("mlx_affine_gemv_\(bits)")
         }
-        // A word must not straddle a group, which is what lets the kernel look the scale up
-        // once per word. Every MLX group size is a power of two and at least 32, so this
-        // refuses nothing real; it exists because the alternative to refusing is decoding part
-        // of a row with a neighbouring group's scale and returning a finite wrong answer.
-        precondition(
-            groupSize >= 32 / bits && groupSize % (32 / bits) == 0
-                && groupSize & (groupSize - 1) == 0,
-            "group of \(groupSize) does not align with \(32 / bits) values a word")
+        if bits == 5 {
+            // Thirty-two values, five words, is the smallest whole unit at 5 bits (D-030).
+            precondition(
+                cols % 32 == 0 && groupSize % 32 == 0,
+                "5-bit rows and groups must be multiples of 32 columns, got \(cols) / \(groupSize)")
+        } else if bits == 6 {
+            // Sixteen values, three words, is the smallest whole unit at 6 bits, and the kernel
+            // reads the scale once a unit. A row or a group that is not a multiple of sixteen
+            // would have a unit straddle it.
+            precondition(
+                cols % 16 == 0 && groupSize % 16 == 0,
+                "6-bit rows and groups must be multiples of 16 columns, got \(cols) / \(groupSize)")
+        } else {
+            // A word must not straddle a group, which is what lets the kernel look the scale up
+            // once per word. Every MLX group size is a power of two and at least 32, so this
+            // refuses nothing real; it exists because the alternative to refusing is decoding
+            // part of a row with a neighbouring group's scale and returning a finite wrong
+            // answer.
+            precondition(
+                groupSize >= 32 / bits && groupSize % (32 / bits) == 0
+                    && groupSize & (groupSize - 1) == 0,
+                "group of \(groupSize) does not align with \(32 / bits) values a word")
+        }
         try encode(
             "mlx_affine_gemv_\(bits)", in: commandBuffer,
             threadgroups: (rows + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
@@ -408,7 +423,7 @@ public struct ForwardEncoder: Sendable {
         let padded = Self.paddedTokens(tokens)
         var dims = SIMD3<UInt32>(UInt32(tokens), UInt32(cols), UInt32(padded))
         let pipeline = try context.pipeline("transpose_activations")
-        let encoder = try context.sharedEncoder(for: commandBuffer)
+        let encoder = try context.encoder(for: commandBuffer, name: "transpose_activations")
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(input, offset: inputOffset, index: 0)
         encoder.setBuffer(output, offset: outputOffset, index: 1)
@@ -418,11 +433,26 @@ public struct ForwardEncoder: Sendable {
             threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1))
     }
 
-    /// Chunks a column range divides into at a given bit width, which is how `chunkSums` is
-    /// sized. A chunk is four 32-bit words, so 32 values at 4 bits and 16 at 8.
-    public static func chunkCount(cols: Int, bits: Int) -> Int {
-        cols / (32 / bits) / 4
+    /// Values in one chunk of the batched projection: four 32-bit words, so 32 at 4 bits and
+    /// 16 at 8, at 6 bits the three-word unit, which is also 16, and at 5 bits the five-word
+    /// unit, which is 32.
+    public static func valuesPerChunk(bits: Int) -> Int {
+        switch bits {
+        case 5: return 32
+        case 6: return 16
+        default: return 4 * (32 / bits)
+        }
     }
+
+    /// Chunks a column range divides into at a given bit width, which is how `chunkSums` is
+    /// sized.
+    public static func chunkCount(cols: Int, bits: Int) -> Int {
+        cols / valuesPerChunk(bits: bits)
+    }
+
+    /// The most chunks any supported width needs for `cols`, which is what a `sums` buffer
+    /// shared across widths must hold. Sixteen values a chunk is the narrowest, at 6 and 8.
+    public static func maximumChunkCount(cols: Int) -> Int { cols / 16 }
 
     /// Per-chunk sums of the activations, for the batched projection's bias term.
     ///
@@ -437,9 +467,9 @@ public struct ForwardEncoder: Sendable {
         let chunks = Self.chunkCount(cols: cols, bits: bits)
         guard chunks > 0 else { return }
         var dims = SIMD3<UInt32>(
-            UInt32(chunks), UInt32(padded), UInt32(4 * (32 / bits)))
+            UInt32(chunks), UInt32(padded), UInt32(Self.valuesPerChunk(bits: bits)))
         let pipeline = try context.pipeline("chunk_sums")
-        let encoder = try context.sharedEncoder(for: commandBuffer)
+        let encoder = try context.encoder(for: commandBuffer, name: "chunk_sums")
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(input, offset: inputOffset, index: 0)
         encoder.setBuffer(output, offset: outputOffset, index: 1)
@@ -463,14 +493,17 @@ public struct ForwardEncoder: Sendable {
         rows: Int, cols: Int, tokens: Int, bits: Int, groupSize: Int,
         in commandBuffer: MTLCommandBuffer
     ) throws {
-        guard bits == 4 || bits == 8 else {
+        guard bits == 4 || bits == 5 || bits == 6 || bits == 8 else {
             throw MetalContext.ContextError.functionMissing("mlx_affine_gemm_\(bits)")
         }
         var dims = SIMD4<UInt32>(
             UInt32(rows), UInt32(cols), UInt32(tokens), UInt32(groupSize))
         var padded = UInt32(Self.paddedTokens(tokens))
+        // Four tokens a tile for a batch that small: the eight-token tile is computed whole.
+        let name = tokens <= 4 && bits != 6
+            ? "mlx_affine_gemm_\(bits)_t4" : "mlx_affine_gemm_\(bits)"
         try encode(
-            "mlx_affine_gemm_\(bits)", in: commandBuffer,
+            name, in: commandBuffer,
             threadgroups: (rows + Self.rowsPerThreadgroup * Self.rowBlock - 1)
                 / (Self.rowsPerThreadgroup * Self.rowBlock),
             threadsPerThreadgroup: Self.rowsPerThreadgroup * 32
@@ -607,7 +640,7 @@ public struct ForwardEncoder: Sendable {
         var scale = smScale
         Self.dispatchCounter.record("attention_prefill")
         let pipeline = try context.pipeline("attention_prefill")
-        let encoder = try context.sharedEncoder(for: commandBuffer)
+        let encoder = try context.encoder(for: commandBuffer, name: "attention_prefill")
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(query, offset: 0, index: 0)
         encoder.setBuffer(keyCache, offset: 0, index: 1)
@@ -702,19 +735,22 @@ public struct ForwardEncoder: Sendable {
     public func applyRoPEBatched(
         vector: MTLBuffer, vectorOffset: Int,
         cos: MTLBuffer, sin: MTLBuffer, tableStride: Int,
-        tokens: Int, heads: Int, headDim: Int, in commandBuffer: MTLCommandBuffer
+        tokens: Int, heads: Int, headDim: Int, rotaryDim: Int? = nil,
+        in commandBuffer: MTLCommandBuffer
     ) throws {
+        let rotary = rotaryDim ?? headDim
+        precondition(rotary > 0 && rotary <= headDim && rotary % 2 == 0, "rotary \(rotary)")
         var dims = SIMD4<UInt32>(
-            UInt32(heads), UInt32(headDim), UInt32(headDim / 2), UInt32(tableStride))
+            UInt32(heads), UInt32(headDim), UInt32(rotary / 2), UInt32(tableStride))
         let pipeline = try context.pipeline("rope_apply_batched")
-        let encoder = try context.sharedEncoder(for: commandBuffer)
+        let encoder = try context.encoder(for: commandBuffer, name: "rope_apply_batched")
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(vector, offset: vectorOffset, index: 0)
         encoder.setBuffer(cos, offset: 0, index: 1)
         encoder.setBuffer(sin, offset: 0, index: 2)
         encoder.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
         encoder.dispatchThreads(
-            MTLSize(width: heads * headDim / 2, height: tokens, depth: 1),
+            MTLSize(width: heads * rotary / 2, height: tokens, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 64, height: 4, depth: 1))
     }
 
@@ -800,6 +836,7 @@ public struct ForwardEncoder: Sendable {
         dtBias: MTLBuffer, dtBiasOffset: Int = 0,
         output: MTLBuffer, tokens: Int,
         valueHeads: Int, keyHeads: Int, keyDim: Int, valueDim: Int, eps: Float,
+        snapshots: MTLBuffer? = nil,
         in commandBuffer: MTLCommandBuffer
     ) throws {
         precondition(
@@ -810,6 +847,7 @@ public struct ForwardEncoder: Sendable {
             UInt32(valueHeads), UInt32(keyHeads), UInt32(keyDim), UInt32(valueDim))
         var count = UInt32(tokens)
         var epsilon = eps
+        var snapshotting: UInt32 = snapshots == nil ? 0 : 1
         let threads = max(valueDim, min(keyDim, 256))
         try encode(
             "qwen_delta_rule_chunk", in: commandBuffer,
@@ -825,6 +863,8 @@ public struct ForwardEncoder: Sendable {
             $0.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 7)
             $0.setBytes(&count, length: 4, index: 8)
             $0.setBytes(&epsilon, length: 4, index: 9)
+            $0.setBuffer(snapshots ?? state, offset: 0, index: 10)
+            $0.setBytes(&snapshotting, length: 4, index: 11)
         }
     }
 
@@ -835,12 +875,14 @@ public struct ForwardEncoder: Sendable {
         weight: MTLBuffer, weightOffset: Int = 0,
         bias: MTLBuffer?, biasOffset: Int = 0,
         output: MTLBuffer, tokens: Int, convDim: Int, kernel: Int,
+        snapshots: MTLBuffer? = nil,
         in commandBuffer: MTLCommandBuffer
     ) throws {
         precondition(kernel >= 1 && kernel <= 8, "the window is held in eight registers")
         precondition(tokens > 0, "a chunk of no tokens is a caller's mistake, not a no-op")
         var dims = SIMD3<UInt32>(UInt32(convDim), UInt32(kernel), bias == nil ? 0 : 1)
         var count = UInt32(tokens)
+        var snapshotting: UInt32 = snapshots == nil ? 0 : 1
         try encodeLinear("qwen_causal_conv_chunk", in: commandBuffer, elements: convDim) {
             $0.setBuffer(window, offset: windowOffset, index: 0)
             $0.setBuffer(input, offset: 0, index: 1)
@@ -849,6 +891,8 @@ public struct ForwardEncoder: Sendable {
             $0.setBuffer(output, offset: 0, index: 4)
             $0.setBytes(&dims, length: MemoryLayout<SIMD3<UInt32>>.size, index: 5)
             $0.setBytes(&count, length: 4, index: 6)
+            $0.setBuffer(snapshots ?? window, offset: 0, index: 7)
+            $0.setBytes(&snapshotting, length: 4, index: 8)
         }
     }
 
@@ -884,10 +928,10 @@ public struct ForwardEncoder: Sendable {
     /// The gated RMS norm on a linear layer's output, one threadgroup a value head.
     public func qwenGatedRMSNormHeads(
         input: MTLBuffer, weight: MTLBuffer, weightOffset: Int, gate: MTLBuffer,
-        output: MTLBuffer, heads: Int, dim: Int, eps: Float,
+        output: MTLBuffer, heads: Int, dim: Int, eps: Float, sigmoidGate: Bool = false,
         in commandBuffer: MTLCommandBuffer
     ) throws {
-        var dims = SIMD2<UInt32>(UInt32(heads), UInt32(dim))
+        var dims = SIMD4<UInt32>(UInt32(heads), UInt32(dim), sigmoidGate ? 1 : 0, 0)
         var epsilon = eps
         try encode(
             "qwen_gated_rms_norm_heads", in: commandBuffer,
@@ -897,7 +941,7 @@ public struct ForwardEncoder: Sendable {
             $0.setBuffer(weight, offset: weightOffset, index: 1)
             $0.setBuffer(gate, offset: 0, index: 2)
             $0.setBuffer(output, offset: 0, index: 3)
-            $0.setBytes(&dims, length: MemoryLayout<SIMD2<UInt32>>.size, index: 4)
+            $0.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
             $0.setBytes(&epsilon, length: 4, index: 5)
         }
     }
@@ -971,18 +1015,25 @@ public struct ForwardEncoder: Sendable {
         }
     }
 
+    /// RoPE in place over `heads` vectors of `headDim`.
+    ///
+    /// `rotaryDim` is how many leading components of each head turn, paired `i` with
+    /// `i + rotaryDim / 2`; the rest pass through. Omitted, the whole head turns. The table
+    /// holds at least `rotaryDim / 2` entries.
     public func applyRoPE(
         vector: MTLBuffer, vectorOffset: Int,
         cos: MTLBuffer, sin: MTLBuffer, tableOffset: Int,
-        heads: Int, headDim: Int,
+        heads: Int, headDim: Int, rotaryDim: Int? = nil,
         in commandBuffer: MTLCommandBuffer
     ) throws {
-        var dims = SIMD2<UInt32>(UInt32(heads), UInt32(headDim))
-        try encodeLinear("rope_apply", in: commandBuffer, elements: heads * headDim / 2) {
+        let rotary = rotaryDim ?? headDim
+        precondition(rotary > 0 && rotary <= headDim && rotary % 2 == 0, "rotary \(rotary)")
+        var dims = SIMD4<UInt32>(UInt32(heads), UInt32(headDim), UInt32(rotary), 0)
+        try encodeLinear("rope_apply", in: commandBuffer, elements: heads * rotary / 2) {
             $0.setBuffer(vector, offset: vectorOffset, index: 0)
             $0.setBuffer(cos, offset: tableOffset, index: 1)
             $0.setBuffer(sin, offset: tableOffset, index: 2)
-            $0.setBytes(&dims, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
+            $0.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
         }
     }
 
@@ -1133,7 +1184,7 @@ public struct ForwardEncoder: Sendable {
 
         let pipeline = try context.pipeline(name)
         Self.dispatchCounter.record(name, threadgroups: launched)
-        let encoder = try context.sharedEncoder(for: commandBuffer)
+        let encoder = try context.encoder(for: commandBuffer, name: name)
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(query, offset: queryOffset, index: 0)
         encoder.setBuffer(keyCache, offset: 0, index: 1)
@@ -1248,6 +1299,56 @@ public struct ForwardEncoder: Sendable {
             $0.setBuffer(indices, offset: indicesOffset, index: 1)
             $0.setBuffer(weights, offset: weightsOffset, index: 2)
             $0.setBytes(&dims, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
+        }
+    }
+
+    /// Hy-MT3's router for one token: chosen on `sigmoid + bias`, weighted by the sigmoid,
+    /// normalized over the chosen and scaled (D-028).
+    public func routerSigmoidTopK(
+        logits: MTLBuffer, bias: MTLBuffer, biasOffset: Int,
+        indices: MTLBuffer, weights: MTLBuffer,
+        expertCount: Int, topK: Int, scale: Float,
+        in commandBuffer: MTLCommandBuffer
+    ) throws {
+        precondition(
+            topK <= Self.maxRouterTopK,
+            "the router kernel selects at most \(Self.maxRouterTopK) experts, asked \(topK)")
+        var dims = SIMD2<UInt32>(UInt32(expertCount), UInt32(topK))
+        var factor = scale
+        try encode(
+            "router_sigmoid_topk", in: commandBuffer, threadgroups: 1, threadsPerThreadgroup: 32
+        ) {
+            $0.setBuffer(logits, offset: 0, index: 0)
+            $0.setBuffer(bias, offset: biasOffset, index: 1)
+            $0.setBuffer(indices, offset: 0, index: 2)
+            $0.setBuffer(weights, offset: 0, index: 3)
+            $0.setBytes(&dims, length: MemoryLayout<SIMD2<UInt32>>.size, index: 4)
+            $0.setBytes(&factor, length: 4, index: 5)
+        }
+    }
+
+    /// The same for a chunk, one threadgroup a token.
+    public func routerSigmoidTopKBatched(
+        logits: MTLBuffer, bias: MTLBuffer, biasOffset: Int,
+        indices: MTLBuffer, weights: MTLBuffer,
+        expertCount: Int, topK: Int, tokens: Int, scale: Float,
+        in commandBuffer: MTLCommandBuffer
+    ) throws {
+        precondition(
+            topK <= Self.maxRouterTopK,
+            "the router kernel selects at most \(Self.maxRouterTopK) experts, asked \(topK)")
+        var dims = SIMD4<UInt32>(UInt32(expertCount), UInt32(topK), UInt32(tokens), 0)
+        var factor = scale
+        try encode(
+            "router_sigmoid_topk_batch", in: commandBuffer,
+            threadgroups: tokens, threadsPerThreadgroup: 32
+        ) {
+            $0.setBuffer(logits, offset: 0, index: 0)
+            $0.setBuffer(bias, offset: biasOffset, index: 1)
+            $0.setBuffer(indices, offset: 0, index: 2)
+            $0.setBuffer(weights, offset: 0, index: 3)
+            $0.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 4)
+            $0.setBytes(&factor, length: 4, index: 5)
         }
     }
 
@@ -1464,6 +1565,155 @@ public struct ForwardEncoder: Sendable {
             $0.setBuffer(contribution, offset: contributionOffset, index: 1)
             $0.setBuffer(weights, offset: 0, index: 2)
             $0.setBytes(&dims, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
+        }
+    }
+}
+
+// MARK: - Fused routed experts (M-081)
+
+extension ForwardEncoder {
+
+    /// Where an expert's nine tensors sit, relative to its gate's words, and their widths.
+    struct ExpertGeometry: Equatable {
+        var offsets: [UInt32]  // gate w/s/b, up w/s/b, down w/s/b
+        var gateBits: Int
+        var downBits: Int
+        var groupSize: Int
+    }
+
+    /// The geometry of an expert whose three projections are MLX affine and live in one buffer,
+    /// or nil when the fused kernels cannot read it.
+    static func expertGeometry(
+        gate: ProjectionSource, up: ProjectionSource, down: ProjectionSource
+    ) -> (buffer: MTLBuffer, base: Int, geometry: ExpertGeometry)? {
+        guard case let .mlxAffine(gw, gwo, gs, gso, gb, gbo, gateBits, group) = gate,
+            case let .mlxAffine(uw, uwo, us, uso, ub, ubo, upBits, upGroup) = up,
+            case let .mlxAffine(dw, dwo, ds, dso, db, dbo, downBits, downGroup) = down,
+            upBits == gateBits, upGroup == group, downGroup == group,
+            [gs, gb, uw, us, ub, dw, ds, db].allSatisfy({ $0 === gw }),
+            gateBits == 4 || gateBits == 8,
+            downBits == 4 || downBits == 5 || downBits == 8
+        else { return nil }
+        let all = [gwo, gso, gbo, uwo, uso, ubo, dwo, dso, dbo]
+        guard let base = all.min(), base % 4 == 0 else { return nil }
+        return (gw, base, ExpertGeometry(
+            offsets: all.map { UInt32($0 - base) }, gateBits: gateBits, downBits: downBits,
+            groupSize: group))
+    }
+
+    /// Gate, up and SiLU of every expert in one launch: `activated[e][r]`.
+    func qwenFusedGateUp(
+        blobs: [(buffer: MTLBuffer, base: Int)], geometry: ExpertGeometry,
+        input: MTLBuffer, activated: MTLBuffer, inner: Int, cols: Int,
+        in commandBuffer: MTLCommandBuffer
+    ) throws {
+        precondition(!blobs.isEmpty && blobs.count <= 8)
+        var dims = SIMD4<UInt32>(
+            UInt32(inner), UInt32(cols), UInt32(geometry.groupSize), UInt32(blobs.count))
+        var offsets = geometry.offsets
+        let perExpert = (inner + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup
+        try encode(
+            "qwen_experts_gate_up_\(geometry.gateBits)", in: commandBuffer,
+            threadgroups: perExpert * blobs.count,
+            threadsPerThreadgroup: Self.rowsPerThreadgroup * 32
+        ) {
+            for slot in 0..<8 {
+                let blob = blobs[min(slot, blobs.count - 1)]
+                $0.setBuffer(blob.buffer, offset: blob.base, index: slot)
+            }
+            $0.setBuffer(input, offset: 0, index: 8)
+            $0.setBuffer(activated, offset: 0, index: 9)
+            $0.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 10)
+            $0.setBytes(&offsets, length: offsets.count * 4, index: 11)
+        }
+    }
+
+    /// Every expert's down projection, weighted, summed in rank order, plus the shared
+    /// expert: `output[r]`.
+    func qwenFusedDown(
+        blobs: [(buffer: MTLBuffer, base: Int)], geometry: ExpertGeometry,
+        activated: MTLBuffer, weights: MTLBuffer, shared: MTLBuffer, output: MTLBuffer,
+        hidden: Int, inner: Int, in commandBuffer: MTLCommandBuffer
+    ) throws {
+        precondition(!blobs.isEmpty && blobs.count <= 8)
+        var dims = SIMD4<UInt32>(
+            UInt32(hidden), UInt32(inner), UInt32(geometry.groupSize), UInt32(blobs.count))
+        var offsets = geometry.offsets
+        try encode(
+            "qwen_experts_down_\(geometry.downBits)", in: commandBuffer,
+            threadgroups: (hidden + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup,
+            threadsPerThreadgroup: Self.rowsPerThreadgroup * 32
+        ) {
+            for slot in 0..<8 {
+                let blob = blobs[min(slot, blobs.count - 1)]
+                $0.setBuffer(blob.buffer, offset: blob.base, index: slot)
+            }
+            $0.setBuffer(activated, offset: 0, index: 8)
+            $0.setBuffer(weights, offset: 0, index: 9)
+            $0.setBuffer(shared, offset: 0, index: 10)
+            $0.setBuffer(output, offset: 0, index: 11)
+            $0.setBytes(&dims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 12)
+            $0.setBytes(&offsets, length: offsets.count * 4, index: 13)
+        }
+    }
+}
+
+extension ForwardEncoder {
+
+    /// The batched forms of the two fused expert kernels, for a few tokens (M-081): every
+    /// (token, rank) pair has its own expert, found through a table of GPU addresses, so a
+    /// layer's experts, however many distinct, are two launches.
+    func qwenFusedExpertsBatch(
+        pairs: [(buffer: MTLBuffer, base: Int)], geometry: ExpertGeometry, ranks: Int,
+        tokens: Int, input: MTLBuffer, activated: MTLBuffer, weights: MTLBuffer,
+        shared: MTLBuffer, output: MTLBuffer, hidden: Int, inner: Int,
+        in commandBuffer: MTLCommandBuffer
+    ) throws {
+        precondition(pairs.count == tokens * ranks && pairs.count <= 64)
+        var table = [UInt64](repeating: 0, count: 64)
+        for (index, pair) in pairs.enumerated() {
+            table[index] = pair.buffer.gpuAddress + UInt64(pair.base)
+        }
+        var distinct: [ObjectIdentifier: MTLBuffer] = [:]
+        for pair in pairs { distinct[ObjectIdentifier(pair.buffer)] = pair.buffer }
+        let resources = Array(distinct.values)
+        var offsets = geometry.offsets
+        var count = UInt32(ranks)
+
+        var upDims = SIMD4<UInt32>(
+            UInt32(inner), UInt32(hidden), UInt32(geometry.groupSize), UInt32(pairs.count))
+        let perPair = (inner + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup
+        try encode(
+            "qwen_experts_gate_up_batch_\(geometry.gateBits)", in: commandBuffer,
+            threadgroups: perPair * pairs.count,
+            threadsPerThreadgroup: Self.rowsPerThreadgroup * 32
+        ) {
+            $0.useResources(resources, usage: .read)
+            $0.setBytes(&table, length: table.count * 8, index: 0)
+            $0.setBuffer(input, offset: 0, index: 1)
+            $0.setBuffer(activated, offset: 0, index: 2)
+            $0.setBytes(&upDims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 3)
+            $0.setBytes(&offsets, length: offsets.count * 4, index: 4)
+            $0.setBytes(&count, length: 4, index: 5)
+        }
+
+        var downDims = SIMD4<UInt32>(
+            UInt32(hidden), UInt32(inner), UInt32(geometry.groupSize), UInt32(tokens))
+        let perToken = (hidden + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup
+        try encode(
+            "qwen_experts_down_batch_\(geometry.downBits)", in: commandBuffer,
+            threadgroups: perToken * tokens,
+            threadsPerThreadgroup: Self.rowsPerThreadgroup * 32
+        ) {
+            $0.useResources(resources, usage: .read)
+            $0.setBytes(&table, length: table.count * 8, index: 0)
+            $0.setBuffer(activated, offset: 0, index: 1)
+            $0.setBuffer(weights, offset: 0, index: 2)
+            $0.setBuffer(shared, offset: 0, index: 3)
+            $0.setBuffer(output, offset: 0, index: 4)
+            $0.setBytes(&downDims, length: MemoryLayout<SIMD4<UInt32>>.size, index: 5)
+            $0.setBytes(&offsets, length: offsets.count * 4, index: 6)
+            $0.setBytes(&count, length: 4, index: 7)
         }
     }
 }

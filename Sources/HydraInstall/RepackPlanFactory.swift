@@ -49,13 +49,14 @@ public enum RepackPlanFactory {
                 throw FactoryError.unsupported(.gemma4, actual: "\(type(of: model))")
             }
             return try GemmaRepackPlan(config: config, weightMap: weightMap, headers: headers)
-        case .qwen35Moe:
+        case .qwen35Moe, .hyMT3, .qwen4:
             guard let config = model as? Qwen35MoeConfig else {
-                throw FactoryError.unsupported(.qwen35Moe, actual: "\(type(of: model))")
+                throw FactoryError.unsupported(model.architecture, actual: "\(type(of: model))")
             }
             // Both published builds go through here. They differ only in the widths the config
             // carries, and every byte count is read per tensor rather than from a model-wide
-            // constant, so the 4-bit and 8-bit plans are the same code.
+            // constant, so the 4-bit and 8-bit plans are the same code. Hy-MT3 is the same
+            // plan again: the Qwen family's tensors under GLM4-MoE names (D-028).
             return try QwenRepackPlan(
                 config: config, weightMap: weightMap, headers: headers)
         }

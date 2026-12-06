@@ -89,8 +89,8 @@ struct QwenAttentionLayerTests {
         func project(_ m: [[Double]], _ v: [Double]) -> [Double] {
             m.map { row in zip(row, v).reduce(0) { $0 + $1.0 * $1.1 } }
         }
-        let frequencies = Gemma4ReferenceOps.inverseFrequencies(
-            headDim: shape.headDim, theta: shape.ropeTheta, rotatingPairs: shape.rotatingPairs)
+        let frequencies = QwenReferenceOps.partialInverseFrequencies(
+            rotaryDim: shape.rotaryDim, theta: shape.ropeTheta)
         // Several tokens, so the attention distribution has something to be wrong about.
         for position in 0..<4 {
             let x = deterministic(shape.hiddenSize, 0x3300 + UInt64(position))
@@ -113,16 +113,16 @@ struct QwenAttentionLayerTests {
             // Norm first, then the rotary.
             for head in 0..<shape.heads {
                 let span = (head * shape.headDim)..<((head + 1) * shape.headDim)
-                let rotated = Gemma4ReferenceOps.applyRoPE(
+                let rotated = QwenReferenceOps.applyPartialRoPE(
                     Gemma4ReferenceOps.rmsNorm(Array(query[span]), weight: w.qNorm, eps: shape.eps),
-                    position: position, frequencies: frequencies)
+                    position: Double(position), frequencies: frequencies)
                 for (i, v) in rotated.enumerated() { query[head * shape.headDim + i] = v }
             }
             for head in 0..<shape.keyValueHeads {
                 let span = (head * shape.headDim)..<((head + 1) * shape.headDim)
-                let rotated = Gemma4ReferenceOps.applyRoPE(
+                let rotated = QwenReferenceOps.applyPartialRoPE(
                     Gemma4ReferenceOps.rmsNorm(Array(key[span]), weight: w.kNorm, eps: shape.eps),
-                    position: position, frequencies: frequencies)
+                    position: Double(position), frequencies: frequencies)
                 for (i, v) in rotated.enumerated() { key[head * shape.headDim + i] = v }
             }
             keys.append(key)
@@ -159,17 +159,35 @@ struct QwenAttentionLayerTests {
         }
     }
 
-    /// Only a quarter of the head dimension turns, and the rest keeps zero frequency.
-    @Test("Partial rotary turns a quarter of the head")
+    /// Only a quarter of the head turns: the leading `rotaryDim` components, paired `i` with
+    /// `i + rotaryDim / 2`, and everything past them is untouched (D-030).
+    @Test("Partial rotary turns the leading quarter of the head")
     func partialRotary() {
         #expect(shape.rotatingPairs == 1, "a quarter of 8 is 2 components, so one pair")
-        let frequencies = Gemma4ReferenceOps.inverseFrequencies(
-            headDim: shape.headDim, theta: shape.ropeTheta,
-            rotatingPairs: shape.rotatingPairs)
-        #expect(frequencies[0] != 0)
-        for i in shape.rotatingPairs..<frequencies.count {
-            #expect(frequencies[i] == 0, "pair \(i) must not turn")
-        }
+        let frequencies = QwenReferenceOps.partialInverseFrequencies(
+            rotaryDim: shape.rotaryDim, theta: shape.ropeTheta)
+        #expect(frequencies == [1.0], "the first frequency is theta^0")
+        let x = (0..<shape.headDim).map { Double($0 + 1) }
+        let got = QwenReferenceOps.applyPartialRoPE(x, position: 1, frequencies: frequencies)
+        #expect(abs(got[0] - (1 * cos(1.0) - 2 * sin(1.0))) < 1e-12, "0 pairs with 1")
+        #expect(abs(got[1] - (2 * cos(1.0) + 1 * sin(1.0))) < 1e-12)
+        #expect(Array(got[2...]) == Array(x[2...]), "the rest passes through")
+    }
+
+    /// The published shape, against HF's definition written out by hand: at a 256-wide head and
+    /// factor 0.25, component 0 pairs with 32 and the 32nd frequency is `θ^(-62/64)`.
+    @Test("Partial rotary at the published shape pairs i with i + 32")
+    func partialRotaryPublishedShape() {
+        let theta = 10_000_000.0
+        let frequencies = QwenReferenceOps.partialInverseFrequencies(rotaryDim: 64, theta: theta)
+        #expect(frequencies.count == 32)
+        #expect(abs(frequencies[31] - 1.0 / pow(theta, 62.0 / 64.0)) < 1e-18)
+        var x = [Double](repeating: 0, count: 256)
+        x[0] = 1
+        let got = QwenReferenceOps.applyPartialRoPE(x, position: 3, frequencies: frequencies)
+        #expect(abs(got[0] - cos(3.0)) < 1e-12)
+        #expect(abs(got[32] - sin(3.0)) < 1e-12, "the partner of 0 is 32, not 128")
+        #expect(got[128] == 0)
     }
 
     /// The gate is per head, so silencing one head's gate silences only that head.

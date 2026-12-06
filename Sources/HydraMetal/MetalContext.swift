@@ -43,7 +43,7 @@ public final class MetalContext: @unchecked Sendable {
 
     public init(
         shaderFiles: [String] = [
-            "common", "mxfp4", "attention", "dense", "batch", "tiled", "gemma", "qwen", "vision",
+            "common", "mxfp4", "attention", "dense", "batch", "tiled", "gemma", "qwen", "hy", "qwen4", "experts", "vision",
             "probe",
         ]
     ) throws {
@@ -170,6 +170,25 @@ public final class MetalContext: @unchecked Sendable {
         return encoder
     }
 
+    /// GPU time per kernel, when `HYDRA_PROFILE_KERNELS` is set (M-081).
+    public lazy var profiler = KernelProfiler(device: device)
+
+    /// The encoder for one dispatch of `name`: a timed encoder of its own when profiling, the
+    /// shared one otherwise.
+    public func encoder(for commandBuffer: MTLCommandBuffer, name: String) throws
+        -> MTLComputeCommandEncoder
+    {
+        if KernelProfiler.enabled {
+            closeEncoder()
+            if let timed = profiler.encoder(for: commandBuffer, name: name) {
+                openEncoder = timed
+                openBuffer = commandBuffer
+                return timed
+            }
+        }
+        return try sharedEncoder(for: commandBuffer)
+    }
+
     /// Ends the open encoder, if there is one. Idempotent.
     public func closeEncoder() {
         openEncoder?.endEncoding()
@@ -190,6 +209,7 @@ public final class MetalContext: @unchecked Sendable {
     /// it is the one worth spending a branch on. `waitUntilCompleted` alone is not a check.
     public func wait(_ commandBuffer: MTLCommandBuffer) throws {
         commandBuffer.waitUntilCompleted()
+        if KernelProfiler.enabled { profiler.finished(commandBuffer) }
         if let error = commandBuffer.error {
             throw ContextError.commandBufferFailed(
                 "\((error as NSError).localizedDescription) "

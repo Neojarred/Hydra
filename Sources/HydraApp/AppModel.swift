@@ -104,29 +104,14 @@ public final class AppModel {
     /// Settings chosen at load time (D-005). The slot count is exposed deliberately:
     /// it is what makes the memory/speed trade-off tangible.
     public var contextLength = 4096
-    /// The minimum by default: one slot per selected expert.
+    /// The count the stepper shows when the user picks one rather than taking the recommendation.
     ///
-    /// Eight slots were the default for a while, on a measurement that gave them a 42 %
-    /// lead. That lead was in fact the lead of the fixed overheads they masked, GPU
-    /// synchronization and sampling. Once those were fixed, the gap falls to 10 % in a
-    /// paired comparison (7.7 against 8.5 tok/s), for twice the cache footprint:
-    /// 1.18 GiB against 2.37 (docs/02-MEASUREMENTS.md, M-018).
+    /// The recommendation itself is `ExpertCachePolicy.recommended`, and both the label and the
+    /// load read it from there. They did not always: the label showed the minimum while the
+    /// engine, handed `nil`, loaded twice that, so "recommended (8)" ran at sixteen.
     ///
-    /// Ten per cent is not worth 1.19 GiB in an application whose point is to show what
-    /// it is enough to hold in memory. The setting stays exposed.
-    /// Eight, deliberately, and not `ExpertCachePolicy.balanced`'s sixteen.
-    ///
-    /// That policy was measured before prefill was batched, when eight cost about 12 % of
-    /// decoding speed. Re-measured after, at 800 prompt tokens and an 8k context, the gap has
-    /// mostly closed and the memory has not:
-    ///
-    ///     slots    prefill    decode      footprint
-    ///     8        25.4 s     8.63 tok/s   2.76 GiB
-    ///     16       26.9 s     8.87 tok/s   3.52 GiB
-    ///
-    /// 758 MiB for 3 % is the wrong side of the trade for an app whose point is running a
-    /// 26B model in a small footprint. The CLI keeps `balanced`, which is the right default
-    /// for a benchmark and the wrong one here.
+    /// The setting is exposed because the trade is real and differs by model (M-079): Gemma 4
+    /// decodes 25 % faster at 32 slots than at 8, Qwen 3.6 gains nothing and loses above 32.
     public var slotsPerLayer = 8
     public var useRecommendedSlots = true
 
@@ -136,8 +121,8 @@ public final class AppModel {
     /// length or a model change can lower it below a number the user already picked. Without
     /// this the stepper displays a value the engine will silently reduce, which is the exact
     /// mismatch the bounds were added to remove.
-    public func clampSlots(to bounds: (recommended: Int, maximum: Int, footprint: Int)) {
-        slotsPerLayer = min(max(slotsPerLayer, bounds.recommended), max(bounds.recommended, bounds.maximum))
+    public func clampSlots(to bounds: SlotBounds) {
+        slotsPerLayer = min(max(slotsPerLayer, bounds.minimum), bounds.maximum)
     }
 
     /// The model the library has selected, which is not the same as the one that is loaded.
@@ -164,15 +149,22 @@ public final class AppModel {
     ///
     /// The runtime has always clamped to `ceilingSlotsPerLayer`, computed from the device's own
     /// `recommendedMaxWorkingSetSize` less the resident weights, the KV cache and the scratch.
-    /// The **interface** did not know that: its stepper went to 128 whatever the machine, so a
-    /// user could ask for a number that was silently reduced, and the footprint shown afterwards
-    /// did not match what they chose.
-    ///
-    /// - Returns: the recommended count, the most this machine can hold, and the footprint the
-    ///   given count would produce. `nil` when no Metal device is available.
-    public func slotBounds(
-        for entry: CatalogEntry, at slots: Int
-    ) -> (recommended: Int, maximum: Int, footprint: Int)? {
+    /// The interface uses the same budget, so the stepper cannot offer a number the engine
+    /// would silently reduce, and the recommendation it names is the one the engine applies.
+    public struct SlotBounds: Equatable, Sendable {
+        /// One slot per selected expert: below this a token cannot be decoded.
+        public let minimum: Int
+        /// What loads when the user does not choose, `ExpertCachePolicy.recommended`.
+        public let recommended: Int
+        /// The most this machine can hold, never below the minimum.
+        public let maximum: Int
+        /// The footprint of the count that would actually load.
+        public let footprint: Int
+    }
+
+    /// - Parameter slots: the count the user chose, or `nil` for the recommendation.
+    /// - Returns: `nil` when no Metal device is available or the model cannot fit at all.
+    public func slotBounds(for entry: CatalogEntry, at slots: Int?) -> SlotBounds? {
         guard let device = MTLCreateSystemDefaultDevice() else { return nil }
         func budget(_ policy: ExpertCachePolicy) -> MemoryBudget {
             MemoryBudget(
@@ -184,10 +176,13 @@ public final class AppModel {
         }
         let minimal = budget(.minimal)
         guard minimal.fits else { return nil }
-        return (
-            recommended: minimal.expertSlotsPerLayer,
-            maximum: minimal.ceilingSlotsPerLayer,
-            footprint: budget(.slotsPerLayer(slots)).totalFootprintBytes)
+        let recommended = budget(.recommended)
+        let chosen = slots.map { budget(.slotsPerLayer($0)) } ?? recommended
+        return SlotBounds(
+            minimum: minimal.expertSlotsPerLayer,
+            recommended: recommended.expertSlotsPerLayer,
+            maximum: max(minimal.expertSlotsPerLayer, minimal.ceilingSlotsPerLayer),
+            footprint: chosen.totalFootprintBytes)
     }
 
     public static let contextChoices = [2048, 4096, 8192, 16384, 32768, 65536, 131_072]
@@ -292,7 +287,16 @@ public final class AppModel {
                 let repacker = StreamingRepacker(
                     plan: plan,
                     source: HuggingFaceSource(client: client, repo: entry.repository),
-                    auxiliary: { partial in _ = try await installer.install(into: partial) })
+                    auxiliary: { partial in
+                        _ = try await installer.install(into: partial)
+                        // Qwen 4's prediction layer, from the one conversion that keeps it
+                        // (D-030). Optional: the model runs without it, only slower, and
+                        // `hydra install-mtp` can add it later, so a failure here is not the
+                        // install's.
+                        if (entry.model as? Qwen35MoeConfig)?.qwen4 != nil {
+                            try? await Qwen4MTPInstaller(client: client).install(into: partial)
+                        }
+                    })
 
                 let started = Date()
                 let destination = try ModelLocations.root(for: entry)
@@ -468,8 +472,18 @@ public final class AppModel {
         searchStatus = nil
 
         // The history stops before the answer currently being written.
-        let turns = conversation.turns(upTo: index)
+        var turns = conversation.turns(upTo: index)
         let settings = conversation.settings
+        // A translator gets one request, the message being answered in its own template, and
+        // no history: Hy-MT3 is trained on single requests, and earlier translations replayed
+        // ahead of this one would read to it as text to translate.
+        if loaded?.entry.model.architecture.isTranslator == true,
+            let source = conversation.messages[..<index].last(where: { $0.role == .user })
+        {
+            turns = [.user(HyMT3Prompt.request(
+                text: source.translationSource, into: settings.targetLanguage,
+                terms: settings.glossaryTerms))]
+        }
         // Flat and in prompt order, which is the order the image pads appear in and therefore
         // the order the runner splices them.
         let images = conversation.imagePaths(upTo: index)

@@ -408,6 +408,7 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var attachments: [Message.Attachment] = []
     @State private var showingImporter = false
+    @State private var showsGlossary = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -526,7 +527,9 @@ struct ChatView: View {
                 .help("Attach a text file to the conversation")
                 .disabled(model.isGenerating)
 
-                TextField("Message…", text: $draft, axis: .vertical)
+                TextField(
+                    isTranslator ? "Text to translate…" : "Message…",
+                    text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .lineLimit(1...6)
                     .padding(.horizontal, 11).padding(.vertical, 8)
@@ -552,24 +555,11 @@ struct ChatView: View {
 
     private func settingsRow(_ conversation: Conversation) -> some View {
         HStack(spacing: 16) {
-            Picker("", selection: binding(\.reasoningEffort)) {
-                ForEach(reasoningChoices, id: \.rawValue) { level in
-                    Text(label(for: level)).tag(level.rawValue)
-                }
+            if isTranslator {
+                translatorControls
+            } else {
+                reasoningAndSearch
             }
-            .labelsHidden()
-            .frame(width: 190)
-            // Disabled rather than ignored. A searching turn answers without thinking whatever
-            // this says (M-077), and a control that silently does nothing is worse than one
-            // that is visibly overridden and says why.
-            .disabled(searchOverridesThinking)
-            .help(searchOverridesThinking
-                ? "A search answers from the results without thinking: on this model, "
-                    + "reasoning over a long turn is what makes it repeat itself. Switch "
-                    + "search off to choose again."
-                : "How much the model reasons before answering.")
-
-            searchToggle
 
             Spacer()
 
@@ -600,6 +590,87 @@ struct ChatView: View {
                 capacity: model.loaded?.contextLength ?? model.contextLength,
                 isLive: model.loaded != nil)
         }
+    }
+
+    /// The reasoning choice and the search switch, for every model that converses.
+    @ViewBuilder private var reasoningAndSearch: some View {
+        Picker("", selection: binding(\.reasoningEffort)) {
+            ForEach(reasoningChoices, id: \.rawValue) { level in
+                Text(label(for: level)).tag(level.rawValue)
+            }
+        }
+        .labelsHidden()
+        .frame(width: 190)
+        // Disabled rather than ignored. A searching turn answers without thinking whatever
+        // this says (M-077), and a control that silently does nothing is worse than one
+        // that is visibly overridden and says why.
+        .disabled(searchOverridesThinking)
+        .help(searchOverridesThinking
+            ? "A search answers from the results without thinking: on this model, "
+                + "reasoning over a long turn is what makes it repeat itself. Switch "
+                + "search off to choose again."
+            : "How much the model reasons before answering.")
+
+        searchToggle
+    }
+
+    private var isTranslator: Bool {
+        model.loaded?.entry.model.architecture.isTranslator == true
+    }
+
+    /// A translator's controls: where the text goes, and any renderings that must hold.
+    ///
+    /// Reasoning and search are absent rather than disabled. Hy-MT3's template switches
+    /// thinking off, and the model has no tool dialect, so either control would be a switch
+    /// wired to nothing.
+    @ViewBuilder private var translatorControls: some View {
+        Picker("", selection: Binding(
+            get: { model.current?.settings.targetLanguage.code ?? "en" },
+            set: { newValue in
+                guard var conversation = model.current else { return }
+                conversation.settings.translateTo = newValue
+                model.current = conversation
+            })
+        ) {
+            ForEach(HyMT3Prompt.languages) { language in
+                Text(language.name).tag(language.code)
+            }
+        }
+        .labelsHidden()
+        .frame(width: 190)
+        .help("The language every message in this conversation is translated into")
+
+        Button {
+            showsGlossary.toggle()
+        } label: {
+            Label(glossaryLabel, systemImage: "character.book.closed")
+        }
+        .buttonStyle(.borderless)
+        .help("Fixed renderings the translation must use, one \u{201C}source = target\u{201D} a line")
+        .popover(isPresented: $showsGlossary, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Glossary").font(.headline)
+                Text("One term a line, as source = target.")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: Binding(
+                    get: { model.current?.settings.glossary ?? "" },
+                    set: { newValue in
+                        guard var conversation = model.current else { return }
+                        conversation.settings.glossary = newValue
+                        model.current = conversation
+                    }))
+                    .font(.body.monospaced())
+                    .frame(width: 300, height: 140)
+                    .scrollContentBackground(.hidden)
+                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+            }
+            .padding(14)
+        }
+    }
+
+    private var glossaryLabel: String {
+        let count = model.current?.settings.glossaryTerms.count ?? 0
+        return count == 0 ? "Glossary" : "Glossary (\(count))"
     }
 
     /// Whether search is taking the reasoning decision out of the user's hands this turn.
@@ -672,7 +743,8 @@ struct ChatView: View {
     /// `<think></think>` block, and there is nothing in the checkpoint that distinguishes a
     /// low from a high, so offering three would be inventing behaviour it does not have.
     private var reasoningChoices: [ReasoningLevel] {
-        isThinkingSwitch
+        if model.loaded?.entry.architecture == .qwen4 { return ReasoningLevel.allCases }
+        return isThinkingSwitch
             ? [.off, .medium]
             : ReasoningLevel.allCases.filter { $0 != .off }
     }
@@ -680,13 +752,23 @@ struct ChatView: View {
     private var isThinkingSwitch: Bool {
         switch model.loaded?.entry.architecture {
         case .gemma4, .qwen35Moe: return true
-        case .gptOss, nil: return false
+        case .gptOss, .hyMT3, .qwen4, nil: return false
         }
     }
 
     private func label(for level: ReasoningLevel) -> String {
         if isThinkingSwitch {
             return level == .off ? "No thinking" : "Thinking"
+        }
+        // Qwen 4's template has four efforts, and this app's medium is the model's default
+        // `high` (D-030), so the labels name the model's levels rather than the app's.
+        if model.loaded?.entry.architecture == .qwen4 {
+            switch level {
+            case .off: return "No thinking"
+            case .low: return "Low thinking"
+            case .medium: return "Thinking"
+            case .high: return "Extra-high thinking"
+            }
         }
         switch level {
         case .off: return "No reasoning"
@@ -744,7 +826,8 @@ struct ChatView: View {
     /// Whether the loaded model can read pictures at all. GPT-OSS has no tower.
     private var modelReadsImages: Bool {
         switch model.loaded?.entry.model.architecture {
-        case .qwen35Moe, .gemma4: return true
+        // Qwen 4's tower is Qwen 3.6's, unchanged (D-030).
+        case .qwen35Moe, .qwen4, .gemma4: return true
         default: return false
         }
     }
@@ -752,7 +835,7 @@ struct ChatView: View {
     /// What an image costs on the loaded model, from its header alone.
     private func planImage(_ url: URL) -> (tokens: Int, width: Int, height: Int)? {
         switch model.loaded?.entry.model.architecture {
-        case .qwen35Moe:
+        case .qwen35Moe, .qwen4:
             let config = Qwen35VisionConfig.a3b
             guard let planned = try? ImagePatcher(config: config).plan(for: url) else { return nil }
             return (

@@ -68,6 +68,63 @@ public struct Qwen35MoeConfig: Sendable {
     public let gateBits: Int
     public let groupSize: Int
 
+    // MARK: - The Hy-MT3 variant (D-028)
+
+    /// Whose checkpoint this describes. The blocks are shared; the names, the router and the
+    /// first layer are not.
+    ///
+    /// Tencent's Hy-MT3-30B-A3B (`hy_v3`) is GLM4-MoE in shape, and GLM4-MoE is this model's
+    /// attention layer without its gate, run at every layer instead of one in four, with a
+    /// DeepSeek-style router. So it is expressed as a value of this configuration rather than as
+    /// a fourth runner: a fourth copy of the prefill pipeline would run, return finite numbers,
+    /// and disagree with this one by a little wherever one of them was fixed and the other not.
+    public enum Family: String, Sendable, Equatable {
+        case qwen35
+        case hyV3
+        /// Qwen 4 (D-030): the Qwen 3.6 blocks without their norms or residuals, wrapped in a
+        /// four-stream hyper-connection, plus the engram and the attention indexer, which
+        /// `qwen4` describes.
+        case qwen4
+    }
+
+    /// How the router turns logits into a selection and its weights.
+    public enum RouterScoring: Sendable, Equatable {
+        /// Qwen: softmax over the top-k logits, which equals a full softmax renormalized.
+        case softmax
+        /// Hy-MT3 (and GLM4-MoE, DeepSeek-V3): `s = sigmoid(logit)`. The experts are **chosen**
+        /// on `s + bias`, a learned per-expert correction, but **weighted** by `s` alone,
+        /// normalized over the chosen eight and multiplied by `scale`. The bias balances load
+        /// during training and is not meant to reach the output.
+        case sigmoidWithBias(scale: Float)
+    }
+
+    public let family: Family
+    public let routerScoring: RouterScoring
+    /// Whether the shared expert is scaled by `sigmoid(shared_expert_gate · h)`. Qwen's is;
+    /// Hy-MT3's is added as it is.
+    public let sharedExpertGated: Bool
+    /// Leading layers whose feed-forward is one dense MLP with no router and no experts.
+    /// `first_k_dense_replace` in the Hy-MT3 config: layer 0 only.
+    public let denseLayerCount: Int
+    public let denseIntermediateSize: Int
+    /// The router's width, or `nil` when the checkpoint keeps it unquantized (BF16). The Hy-MT3
+    /// conversion never quantizes the router, by its own `quant_predicate`.
+    public let routerBits: Int?
+
+    /// The width of every resident projection: `quantBits` in Qwen 3.6's builds, where one
+    /// width serves experts and attention alike, and 8 in Qwen 4's, which keeps everything
+    /// but the experts at 8 bits.
+    public let residentBits: Int
+    /// The experts' `down_proj` width: 5 in Qwen 4's build, `quantBits` elsewhere.
+    public let expertDownBits: Int
+    /// What only Qwen 4 has. `nil` for every other family.
+    public let qwen4: Qwen4Extras?
+
+    /// Qwen 3.6 wants the minimum (M-079). Qwen 4 wants 32: with speculation, a verification
+    /// borrows what the cache holds and copies only the rest, so a larger cache means fewer
+    /// copies, and past 32 the hit rate barely rises while the page cache loses room (M-083).
+    public var preferredSlotsPerLayer: Int { qwen4 != nil ? 32 : expertsPerToken }
+
     public init(
         name: String = "Qwen3.6 35B-A3B",
         layerCount: Int = 40,
@@ -93,7 +150,16 @@ public struct Qwen35MoeConfig: Sendable {
         sharedExpertIntermediateSize: Int = 512,
         quantBits: Int = 4,
         gateBits: Int = 8,
-        groupSize: Int = 64
+        groupSize: Int = 64,
+        family: Family = .qwen35,
+        routerScoring: RouterScoring = .softmax,
+        sharedExpertGated: Bool = true,
+        denseLayerCount: Int = 0,
+        denseIntermediateSize: Int = 0,
+        routerIsBF16: Bool = false,
+        residentBits: Int? = nil,
+        expertDownBits: Int? = nil,
+        qwen4: Qwen4Extras? = nil
     ) {
         self.name = name
         self.layerCount = layerCount
@@ -120,12 +186,55 @@ public struct Qwen35MoeConfig: Sendable {
         self.quantBits = quantBits
         self.gateBits = gateBits
         self.groupSize = groupSize
+        self.family = family
+        self.routerScoring = routerScoring
+        self.sharedExpertGated = sharedExpertGated
+        self.denseLayerCount = denseLayerCount
+        self.denseIntermediateSize = denseIntermediateSize
+        self.routerBits = routerIsBF16 ? nil : gateBits
+        self.residentBits = residentBits ?? quantBits
+        self.expertDownBits = expertDownBits ?? quantBits
+        self.qwen4 = qwen4
+        precondition((family == .qwen4) == (qwen4 != nil), "Qwen 4 extras without the family")
     }
 
     /// The published 4-bit MLX build.
     public static let a3bQ4 = Qwen35MoeConfig()
     /// The published 8-bit MLX build. Larger and slower, not smaller: it buys accuracy (D-026).
     public static let a3bQ8 = Qwen35MoeConfig(name: "Qwen3.6 35B-A3B (8-bit)", quantBits: 8)
+
+    /// Tencent's Hy-MT3-30B-A3B translation model, in the 6-bit MLX build published as
+    /// `netprojects/Hy-MT3-30B-A3B-MLX-6bit`. Transcribed from its `config.json` and checked
+    /// against the shard headers: every projection is 6-bit at group 64, the router is BF16 and
+    /// its correction bias F32.
+    ///
+    /// The linear-attention fields are zero because there are no linear layers: an interval of
+    /// one makes every layer full attention.
+    public static let hyMT3Q6 = Qwen35MoeConfig(
+        name: "Hy-MT3 30B-A3B (6-bit)", layerCount: 48, hiddenSize: 2048,
+        vocabSize: 120_832, rmsNormEps: 1e-5, maxPositionEmbeddings: 262_144,
+        fullAttentionInterval: 1, attentionHeadCount: 32, keyValueHeadCount: 4, headDim: 128,
+        partialRotaryFactor: 1.0, ropeTheta: 11_158_840, attentionOutputGate: false,
+        linearKeyHeads: 0, linearValueHeads: 0, linearKeyHeadDim: 0, linearValueHeadDim: 0,
+        linearConvKernel: 0, expertCount: 128, expertsPerToken: 8, moeIntermediateSize: 768,
+        sharedExpertIntermediateSize: 768, quantBits: 6, gateBits: 6, groupSize: 64,
+        family: .hyV3, routerScoring: .sigmoidWithBias(scale: 2.826),
+        sharedExpertGated: false, denseLayerCount: 1, denseIntermediateSize: 6912,
+        routerIsBF16: true)
+
+    /// A miniature of the Hy-MT3 shape for tests: every layer attends, one dense layer, a
+    /// sigmoid router with a bias, no shared gate, 6-bit throughout.
+    public static let hyTiny = Qwen35MoeConfig(
+        name: "Hy tiny", layerCount: 3, hiddenSize: 64, vocabSize: 256,
+        rmsNormEps: 1e-5, maxPositionEmbeddings: 512, fullAttentionInterval: 1,
+        attentionHeadCount: 4, keyValueHeadCount: 2, headDim: 16, partialRotaryFactor: 1.0,
+        ropeTheta: 10_000, attentionOutputGate: false,
+        linearKeyHeads: 0, linearValueHeads: 0, linearKeyHeadDim: 0, linearValueHeadDim: 0,
+        linearConvKernel: 0, expertCount: 8, expertsPerToken: 2, moeIntermediateSize: 32,
+        sharedExpertIntermediateSize: 32, quantBits: 6, gateBits: 6, groupSize: 32,
+        family: .hyV3, routerScoring: .sigmoidWithBias(scale: 2.5),
+        sharedExpertGated: false, denseLayerCount: 1, denseIntermediateSize: 64,
+        routerIsBF16: true)
 
     /// A miniature for tests, the same shape at a size that fits in a fixture.
     public static let tiny = Qwen35MoeConfig(
@@ -138,6 +247,13 @@ public struct Qwen35MoeConfig: Sendable {
     // MARK: - Derived shapes
 
     public var queryDim: Int { attentionHeadCount * headDim }
+
+    /// The leading components of a head the rotary turns: 64 of 256 at `partial_rotary_factor
+    /// 0.25`, paired `i` with `i + 32` at frequencies `θ^(-2i/64)`. This is HF's and MLX's
+    /// `default` partial rotary, which is **not** Gemma's proportional one (pairs `i` with
+    /// `i + 128`, frequencies over 256, zeros past the fraction). D-030 records how Qwen 3.6
+    /// ran on the Gemma convention until Qwen 4 exposed it.
+    public var rotaryDim: Int { Int(Double(headDim) * partialRotaryFactor) }
     public var keyValueDim: Int { keyValueHeadCount * headDim }
 
     /// The rows `q_proj` emits, doubled when the layer gates its own output.
@@ -154,30 +270,63 @@ public struct Qwen35MoeConfig: Sendable {
 
     public static let prefix = "language_model.model"
 
-    public func layerTensor(_ suffix: String, layer: Int) -> String {
-        "\(Self.prefix).layers.\(layer).\(suffix)"
+    /// The text model's namespace. Qwen's checkpoint is multimodal and nests it; Hy-MT3's is
+    /// text alone and does not.
+    public var tensorPrefix: String {
+        if qwen4?.drafter == true { return "mtp" }
+        return family == .qwen35 ? Self.prefix : "model"
     }
 
-    public var finalNormTensor: String { "\(Self.prefix).norm.weight" }
-    public var embeddingTensor: String { "\(Self.prefix).embed_tokens.weight" }
+    /// Whether the gated norm after the delta rule gates with a sigmoid (Qwen 4's
+    /// `output_gate_type: sigmoid`) rather than Qwen 3.6's SiLU.
+    public var gatedNormUsesSigmoid: Bool { family == .qwen4 }
+
+    public func layerTensor(_ suffix: String, layer: Int) -> String {
+        "\(tensorPrefix).layers.\(layer).\(suffix)"
+    }
+
+    public var finalNormTensor: String { "\(tensorPrefix).norm.weight" }
+    public var embeddingTensor: String { "\(tensorPrefix).embed_tokens.weight" }
     /// **Not tied.** `tie_word_embeddings` is false, so the head is its own tensor and both it
     /// and the embedding stay resident. Gemma ties them and reads the same table twice.
-    public var headTensor: String { "language_model.lm_head.weight" }
+    public var headTensor: String { "\(headStem).weight" }
+
+    /// `mlp.shared_expert` in Qwen, `mlp.shared_experts` in the GLM4-MoE naming Hy-MT3's
+    /// conversion uses. One letter, and a missing tensor at install if it is wrong.
+    public var sharedExpertStem: String {
+        family == .hyV3 ? "mlp.shared_experts" : "mlp.shared_expert"
+    }
+
+    /// Whether a layer is one of the leading dense ones, with no router and no experts.
+    public func isDenseLayer(_ layer: Int) -> Bool { layer < denseLayerCount }
+
+    /// The layers that route, in order. Only these have an expert file.
+    public var expertLayers: Range<Int> { denseLayerCount..<layerCount }
 
     /// The stems, without a part suffix.
     ///
     /// Quantized, so each of these is three tensors, `.weight`, `.scales` and `.biases`, and
     /// the name that resolves them is the stem. Both forms are needed and neither is derivable
     /// from the other by string surgery a reader should have to verify.
-    public var embeddingStem: String { "\(Self.prefix).embed_tokens" }
-    public var headStem: String { "language_model.lm_head" }
+    public var embeddingStem: String { "\(tensorPrefix).embed_tokens" }
+    public var headStem: String {
+        family == .qwen35 ? "language_model.lm_head" : "lm_head"
+    }
 }
 
 // MARK: - ModelDescriptor
 
 extension Qwen35MoeConfig: ModelDescriptor {
 
-    public var architecture: ModelArchitecture { .qwen35Moe }
+    public var architecture: ModelArchitecture {
+        switch family {
+        case .qwen35: return .qwen35Moe
+        case .hyV3: return .hyMT3
+        case .qwen4: return .qwen4
+        }
+    }
+
+    public var expertLayerCount: Int { layerCount - denseLayerCount }
 
     /// Every fourth layer attends; the rest recur.
     ///
@@ -254,7 +403,19 @@ extension Qwen35MoeConfig: ModelDescriptor {
     /// mildly, and at 0.2 over 256 tokens half of them are clean. Neither term works without
     /// the other, which is why they arrive together.
     public var samplingDefaults: SamplingDefaults {
-        SamplingDefaults(
+        // Tencent's recipe for Hy-MT3: temperature 0.7, top-p 1.0, top-k off, repetition
+        // penalty 1.0. No penalty is the point for a translator: a name or a term the source
+        // repeats has to be repeated in the target, and a presence penalty charges it for that.
+        if family == .hyV3 {
+            return SamplingDefaults(temperature: 0.7, topP: 1.0)
+        }
+        // Qwen 4's card, thinking mode: temperature 1.0, top-p 0.95, top-k 20, and **no**
+        // presence penalty, where Qwen 3.6's asked for 1.5. Its thinking is shorter by design,
+        // so the long-answer loops M-077 answered are not assumed: measure before adding them.
+        if family == .qwen4 {
+            return SamplingDefaults(temperature: 1.0, topP: 0.95, topK: 20)
+        }
+        return SamplingDefaults(
             temperature: 1.0, topP: 0.95, topK: 20, presencePenalty: 1.5,
             frequencyPenalty: 0.2, repeatWindow: 256)
     }
@@ -262,14 +423,10 @@ extension Qwen35MoeConfig: ModelDescriptor {
     public var expertBlobLayout: MLXExpertBlobLayout {
         MLXExpertBlobLayout(
             hiddenSize: hiddenSize, moeIntermediateSize: moeIntermediateSize,
-            bits: quantBits, groupSize: groupSize)
+            bits: quantBits, downBits: expertDownBits, groupSize: groupSize)
     }
 
-    public var expertBlob: any ExpertBlob {
-        MLXExpertBlobLayout(
-            hiddenSize: hiddenSize, moeIntermediateSize: moeIntermediateSize,
-            bits: quantBits, groupSize: groupSize)
-    }
+    public var expertBlob: any ExpertBlob { expertBlobLayout }
 
     public var expertFormat: String { "mlx-affine" }
 
@@ -281,7 +438,12 @@ extension Qwen35MoeConfig: ModelDescriptor {
     /// `installedBytes`, which is what the catalogue shows before a download.
     public var embeddingFileBytes: Int { 0 }
 
-    public var residentEmbeddingTensor: String? { embeddingTensor }
+    /// Qwen 4's n-gram tables, which `engram.bin` holds and the CPU reads a row at a time.
+    public var auxiliaryFileBytes: Int { engramLayout?.byteCount ?? 0 }
+
+    public var residentEmbeddingTensor: String? {
+        qwen4?.drafter == true ? nil : embeddingTensor
+    }
 
     /// Everything that stays in memory, in placement order.
     ///
@@ -290,6 +452,7 @@ extension Qwen35MoeConfig: ModelDescriptor {
     /// cache, and carries a convolution, two per-head parameter vectors and a gated norm that
     /// an attention layer does not.
     public var residentTensors: [(name: String, byteCount: Int)] {
+        if let qwen4 { return qwen4ResidentTensors(qwen4) }
         var out: [(name: String, byteCount: Int)] = []
 
         func plain(_ name: String, _ elements: Int) { out.append((name, elements * 2)) }
@@ -337,21 +500,42 @@ extension Qwen35MoeConfig: ModelDescriptor {
 
             plain(name("post_attention_layernorm.weight"), hiddenSize)
 
-            // The router and the shared expert's gate, both 8-bit in the published builds.
-            quant(name("mlp.gate"), rows: expertCount, cols: hiddenSize, bits: gateBits)
-            quant(name("mlp.shared_expert_gate"), rows: 1, cols: hiddenSize, bits: gateBits)
+            if isDenseLayer(layer) {
+                // One dense MLP and nothing else: no router, no shared branch, no experts.
+                for part in ["gate_proj", "up_proj"] {
+                    quant(name("mlp.\(part)"), rows: denseIntermediateSize, cols: hiddenSize,
+                          bits: quantBits)
+                }
+                quant(name("mlp.down_proj"), rows: hiddenSize, cols: denseIntermediateSize,
+                      bits: quantBits)
+                continue
+            }
+
+            // The router: 8-bit in both Qwen builds, BF16 in Hy-MT3's.
+            if let routerBits {
+                quant(name("mlp.gate"), rows: expertCount, cols: hiddenSize, bits: routerBits)
+            } else {
+                plain(name("mlp.gate.weight"), expertCount * hiddenSize)
+            }
+            if case .sigmoidWithBias = routerScoring {
+                // F32, four bytes an expert, not the two `plain` assumes.
+                out.append((name("mlp.gate.e_score_correction_bias"), expertCount * 4))
+            }
+            if sharedExpertGated {
+                quant(name("mlp.shared_expert_gate"), rows: 1, cols: hiddenSize, bits: gateBits)
+            }
             for part in ["gate_proj", "up_proj"] {
-                quant(name("mlp.shared_expert.\(part)"), rows: sharedExpertIntermediateSize,
+                quant(name("\(sharedExpertStem).\(part)"), rows: sharedExpertIntermediateSize,
                       cols: hiddenSize, bits: quantBits)
             }
-            quant(name("mlp.shared_expert.down_proj"), rows: hiddenSize,
+            quant(name("\(sharedExpertStem).down_proj"), rows: hiddenSize,
                   cols: sharedExpertIntermediateSize, bits: quantBits)
         }
 
         plain(finalNormTensor, hiddenSize)
         // Both, because the embeddings are not tied.
-        quant("\(Self.prefix).embed_tokens", rows: vocabSize, cols: hiddenSize, bits: quantBits)
-        quant("language_model.lm_head", rows: vocabSize, cols: hiddenSize, bits: quantBits)
+        quant(embeddingStem, rows: vocabSize, cols: hiddenSize, bits: quantBits)
+        quant(headStem, rows: vocabSize, cols: hiddenSize, bits: quantBits)
         return out
     }
 

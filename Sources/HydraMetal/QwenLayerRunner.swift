@@ -28,12 +28,30 @@ public struct QwenLayerRunner {
         case attention(QwenAttentionBlock.Weights)
     }
 
+    /// The feed-forward half of a layer: routed, or a single dense MLP.
+    public enum FeedForward {
+        case mixture(QwenMixtureBlock.Weights)
+        case dense(QwenMixtureBlock.Dense)
+    }
+
     public struct LayerWeights {
         public let mixer: TokenMixer
-        public let mixture: QwenMixtureBlock.Weights
+        public let feedForward: FeedForward
+        /// Qwen 4's hyper-connections, engram and indexer for this layer (D-030).
+        public var qwen4: Qwen4Stack.LayerWeights? = nil
         public init(mixer: TokenMixer, mixture: QwenMixtureBlock.Weights) {
             self.mixer = mixer
-            self.mixture = mixture
+            self.feedForward = .mixture(mixture)
+        }
+        public init(mixer: TokenMixer, dense: QwenMixtureBlock.Dense) {
+            self.mixer = mixer
+            self.feedForward = .dense(dense)
+        }
+
+        /// Whether the layer routes, which is whether the CPU has to wait on it.
+        public var routes: Bool {
+            if case .mixture = feedForward { return true }
+            return false
         }
     }
 
@@ -54,10 +72,14 @@ public struct QwenLayerRunner {
     private let attentionBlock: QwenAttentionBlock
     private let mixtureBlock: QwenMixtureBlock
     private let context: MetalContext
+    private let encoder: ForwardEncoder
+    /// Set for Qwen 4, whose layers run inside hyper-connections.
+    public var qwen4: Qwen4Stack? = nil
 
     public init(config: Qwen35MoeConfig, encoder: ForwardEncoder, context: MetalContext) {
         self.config = config
         self.context = context
+        self.encoder = encoder
         linearBlock = QwenLinearBlock(config: config, encoder: encoder)
         attentionBlock = QwenAttentionBlock(config: config, encoder: encoder)
         mixtureBlock = QwenMixtureBlock(config: config, encoder: encoder)
@@ -74,8 +96,32 @@ public struct QwenLayerRunner {
         _ layer: Int, hidden: MTLBuffer, weights: LayerWeights, scratch: Scratch,
         kvCache: KVCache, state: RecurrentStateCache, position: Int,
         cos: MTLBuffer, sin: MTLBuffer, sinks: MTLBuffer,
+        predicting next: QwenMixtureBlock.Weights? = nil,
         in commandBuffer: MTLCommandBuffer
     ) throws {
+        // Qwen 4: the engram feeds the streams first, then the attention's hyper-connection
+        // mixes them into the block's input (D-030).
+        let stack = weights.qwen4 != nil ? qwen4 : nil
+        let project: Qwen4Stack.Project = { [encoder] source, input, output, rows, cols, buffer in
+            try encoder.encodeProjection(
+                source, input: input, inputOffset: 0, output: output, outputOffset: 0,
+                rows: rows, cols: cols, in: buffer)
+        }
+        if let stack, let q4 = weights.qwen4 {
+            try stack.encodeEngram(
+                layer: layer, hidden: hidden, tokens: 1, scratch: stack.decodeScratch,
+                project: project, in: commandBuffer)
+            let input: MTLBuffer
+            switch weights.mixer {
+            case .linear: input = scratch.linear.normed
+            case .attention: input = scratch.attention.normed
+            }
+            try stack.encodeMix(
+                q4.attention, hidden: hidden, mixed: (input, 0),
+                inject: stack.decodeScratch.attentionInject, tokens: 1,
+                scratch: stack.decodeScratch, project: project, in: commandBuffer)
+        }
+
         switch weights.mixer {
         case .linear(let linearWeights):
             // The recurrent layers are stored in their own order; find this layer's slot.
@@ -96,13 +142,55 @@ public struct QwenLayerRunner {
                 valueCache: kvCache.layers[layer].values, sinks: sinks,
                 position: position, visibleStart: visible.start, visibleCount: visible.count,
                 ringSize: kvCache.layers[layer].ringSize,
-                cos: cos, sin: sin, in: commandBuffer)
+                cos: cos, sin: sin,
+                indexer: stack.map { stack in
+                    { [encoder, scratch] buffer in
+                        try stack.encodeIndexer(
+                            layer: layer, x: scratch.attention.normed, tokens: 1,
+                            firstPosition: position, scratch: stack.decodeScratch,
+                            project: project,
+                            rope: { vector, heads, headDim, rotaryDim, buffer in
+                                try encoder.applyRoPE(
+                                    vector: vector, vectorOffset: 0, cos: cos, sin: sin,
+                                    tableOffset: 0, heads: heads, headDim: headDim,
+                                    rotaryDim: rotaryDim, in: buffer)
+                            }, in: buffer)
+                    }
+                },
+                in: commandBuffer)
         }
 
-        // The router and the shared branch go in the same buffer: neither needs the SSD, and
-        // the shared branch is work the GPU can do while the CPU reads the chosen experts.
-        try mixtureBlock.encodeRouterAndShared(
-            hidden: hidden, weights: weights.mixture, scratch: scratch.mixture, in: commandBuffer)
+        if let stack, let q4 = weights.qwen4 {
+            let output: MTLBuffer
+            switch weights.mixer {
+            case .linear: output = scratch.linear.projected
+            case .attention: output = scratch.attention.projected
+            }
+            try stack.encodeInject(
+                hidden: hidden, x: (output, 0), inject: stack.decodeScratch.attentionInject,
+                tokens: 1, in: commandBuffer)
+            try stack.encodeMix(
+                q4.mlp, hidden: hidden, mixed: (scratch.mixture.normed, 0),
+                inject: stack.decodeScratch.mlpInject, tokens: 1,
+                scratch: stack.decodeScratch, project: project, in: commandBuffer)
+        }
+
+        switch weights.feedForward {
+        case .mixture(let mixture):
+            // The router and the shared branch go in the same buffer: neither needs the SSD,
+            // and the shared branch is work the GPU can do while the CPU reads the chosen
+            // experts.
+            try mixtureBlock.encodeRouterAndShared(
+                hidden: hidden, weights: mixture, scratch: scratch.mixture, in: commandBuffer)
+            if let next {
+                try mixtureBlock.encodePrediction(
+                    hidden: hidden, next: next, scratch: scratch.mixture, in: commandBuffer)
+            }
+        case .dense(let dense):
+            // The whole feed-forward: a dense layer is complete once this is encoded.
+            try mixtureBlock.encodeDense(
+                hidden: hidden, weights: dense, scratch: scratch.mixture, in: commandBuffer)
+        }
     }
 
     /// The experts the router chose, read back from the GPU.
@@ -110,14 +198,24 @@ public struct QwenLayerRunner {
         mixtureBlock.selectedExperts(scratch.mixture)
     }
 
+    public func predictedExperts(_ scratch: Scratch) -> [Int] {
+        mixtureBlock.predictedExperts(scratch.mixture)
+    }
+
     /// The routed experts and the sum that folds them back into the residual.
     public func encodeExperts(
         _ experts: [QwenMixtureBlock.Expert], hidden: MTLBuffer, scratch: Scratch,
         in commandBuffer: MTLCommandBuffer
     ) throws {
-        try mixtureBlock.encodeExperts(experts, scratch: scratch.mixture, in: commandBuffer)
-        try mixtureBlock.encodeCombine(
+        try mixtureBlock.encodeExpertsAndCombine(
+            experts, scratch: scratch.mixture, in: commandBuffer)
+        try mixtureBlock.encodeResidual(
             hidden: hidden, scratch: scratch.mixture, in: commandBuffer)
+        if let stack = qwen4 {
+            try stack.encodeInject(
+                hidden: hidden, x: (scratch.mixture.combined, 0),
+                inject: stack.decodeScratch.mlpInject, tokens: 1, in: commandBuffer)
+        }
     }
 
     /// Which block a layer gets, from the descriptor rather than from an index calculation

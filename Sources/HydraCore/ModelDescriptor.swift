@@ -5,14 +5,28 @@ public enum ModelArchitecture: String, Sendable, Codable, CaseIterable {
     case gptOss = "gpt-oss"
     case gemma4 = "gemma-4"
     case qwen35Moe = "qwen-3.5-moe"
+    /// Tencent's Hy-MT3 translation models, `hy_v3`. Run by the Qwen family's blocks with
+    /// different knobs (D-028), and its own case because the tokenizer, the prompt and the
+    /// product around it are its own.
+    case hyMT3 = "hy-mt3"
+    /// Qwen 4 (`qwen4_moe`): Qwen 3.6's blocks inside a four-stream hyper-connection, with an
+    /// n-gram engram at one layer and block-sparse attention (D-030). Its own case because the
+    /// prompt format, the reasoning control and the install are its own.
+    case qwen4 = "qwen-4"
 
     public var label: String {
         switch self {
         case .gptOss: return "GPT-OSS"
         case .gemma4: return "Gemma 4"
         case .qwen35Moe: return "Qwen 3.5/3.6 MoE"
+        case .hyMT3: return "Hy-MT3"
+        case .qwen4: return "Qwen 4"
         }
     }
+
+    /// A model that translates and does nothing else. It has no system prompt, no tools and
+    /// no reasoning, and every request to it is one text and one target language.
+    public var isTranslator: Bool { self == .hyMT3 }
 }
 
 /// The attention geometry of one layer.
@@ -66,7 +80,18 @@ public protocol ModelDescriptor: Sendable {
 
     /// Routed experts per layer, and how many are active per token.
     var expertCount: Int { get }
+    /// Layers that have experts at all. Every layer, except in a model whose first layers are
+    /// dense (Hy-MT3's first is). Declared in the protocol so the override is dispatched.
+    var expertLayerCount: Int { get }
     var expertsPerToken: Int { get }
+
+    /// The expert slots per layer this model should be loaded with when nobody chooses.
+    ///
+    /// Measured per model, because the two models measured disagree in sign (M-079): Gemma 4
+    /// decodes 25 % faster at 32 slots than at 8, and Qwen 3.6 is no faster at any count and
+    /// slower above 32. Declared in the protocol for the reason `samplingDefaults` is: a value
+    /// living only in an extension would be statically dispatched and never read.
+    var preferredSlotsPerLayer: Int { get }
 
     /// The reach of a sliding-attention layer.
     var slidingWindow: Int { get }
@@ -93,6 +118,10 @@ public protocol ModelDescriptor: Sendable {
     /// because it is tied to the output head.
     var embeddingFileBytes: Int { get }
 
+    /// Other files the install writes and nothing maps whole: Qwen 4's `engram.bin`. Zero by
+    /// default. Counted in `installedBytes`, which is what the catalogue checks disk space by.
+    var auxiliaryFileBytes: Int { get }
+
     /// The resident tensor holding the embedding, when there is no separate file.
     ///
     /// `nil` for a model that keeps its embedding out of the working set, which is what
@@ -109,14 +138,16 @@ extension ModelDescriptor {
     public var slidingAttentionLayerCount: Int { layerTypes.count { $0 == .sliding } }
 
     public var expertSlotBytes: Int { expertBlob.strideBytes }
-    public var expertPoolBytes: Int { layerCount * expertCount * expertBlob.sourceBytes }
+    public var expertPoolBytes: Int { expertLayerCount * expertCount * expertBlob.sourceBytes }
     public var residentBytes: Int { residentTensors.reduce(0) { $0 + $1.byteCount } }
 
     /// What lands on disk: the experts, the resident weights, and a separate embedding file
     /// where one exists.
     public var installedBytes: Int {
-        expertPoolBytes + residentBytes + embeddingFileBytes
+        expertPoolBytes + residentBytes + embeddingFileBytes + auxiliaryFileBytes
     }
+
+    public var auxiliaryFileBytes: Int { 0 }
 
     // MARK: - KV cache
 
@@ -161,17 +192,22 @@ extension ModelDescriptor {
     /// recurrent layers has to override it deliberately.
     public var recurrentStateBytes: Int { 0 }
 
+    public var expertLayerCount: Int { layerCount }
+
+    /// The minimum unless a model has been measured to want more: one slot per selected expert.
+    public var preferredSlotsPerLayer: Int { expertsPerToken }
+
     // MARK: - Per-token volumes
 
     /// The bytes the GPU must move to decode one token, a perfect expert cache included: the
     /// selected experts' weights are read whatever happens.
     public var gpuBytesPerDecodedToken: Int {
-        residentBytes + layerCount * expertsPerToken * expertBlob.sourceBytes
+        residentBytes + expertLayerCount * expertsPerToken * expertBlob.sourceBytes
     }
 
     /// The bytes to read from SSD for one token, as a function of the cache hit rate.
     public func diskBytesPerDecodedToken(cacheHitRate: Double) -> Int {
-        let all = layerCount * expertsPerToken * expertBlob.sourceBytes
+        let all = expertLayerCount * expertsPerToken * expertBlob.sourceBytes
         return Int(Double(all) * min(max(1.0 - cacheHitRate, 0), 1))
     }
 }
@@ -216,6 +252,7 @@ extension Gemma4MLXConfig: ModelDescriptor {
     public var maxPositionEmbeddings: Int { base.maxPositionEmbeddings }
     public var expertCount: Int { base.expertCount }
     public var expertsPerToken: Int { base.expertsPerToken }
+    public var preferredSlotsPerLayer: Int { base.preferredSlotsPerLayer }
     public var slidingWindow: Int { base.slidingWindow }
     public var layerTypes: [AttentionPattern] { base.layerTypes }
     public func attentionGeometry(atLayer index: Int) -> AttentionGeometry {

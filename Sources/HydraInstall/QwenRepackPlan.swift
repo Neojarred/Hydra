@@ -96,9 +96,12 @@ public struct QwenRepackPlan: Sendable {
         }
 
         // --- Experts: nine tensors per layer, each fused across the 256 experts ---
+        //
+        // Routing layers only. Hy-MT3's first layer is dense, its MLP is resident, and it gets
+        // no expert file: an empty one would be a file the runtime never opens.
         let blob = config.expertBlobLayout
         let experts = config.expertCount
-        for layer in 0..<config.layerCount {
+        for layer in config.expertLayers {
             let stems = config.expertTensors(layer: layer)
             let slots: [(part: String, slot: ExpertBlobLayout.Slot, bytes: Int)] = [
                 ("weight", blob.gateWeights, blob.gateLayout.weightBytes),
@@ -123,6 +126,31 @@ public struct QwenRepackPlan: Sendable {
                         destinationStride: blob.strideBytes,
                         chunkByteCount: entry.bytes,
                         chunkCount: experts))
+            }
+        }
+
+        // --- Qwen 4's engram tables, each part copied whole into `engram.bin` ---
+        if let engram = config.engramLayout {
+            for table in engram.tables {
+                let stem = config.engramTensorStem(layer: table.layer, head: table.head)
+                let parts: [(String, Int, Int)] = [
+                    ("weight", table.weightsOffset, table.quantization.weightBytes),
+                    ("scales", table.scalesOffset, table.quantization.scaleBytes),
+                    ("biases", table.biasesOffset, table.quantization.biasBytes),
+                ]
+                for (part, offset, bytes) in parts {
+                    let name = "\(stem).\(part)"
+                    let s = try source(name, expecting: bytes)
+                    ops.append(
+                        ScatterCopy(
+                            sourceTensor: name,
+                            sourceShard: s.shard, sourceOffset: s.offset,
+                            destination: .engram,
+                            destinationOffset: offset,
+                            destinationStride: 0,
+                            chunkByteCount: bytes,
+                            chunkCount: 1))
+                }
             }
         }
 
@@ -173,10 +201,11 @@ public struct QwenRepackPlan: Sendable {
             operations: ops, maximumBytes: RepackPlan.maximumSpanBytes)
 
         var sizes: [DestinationFile: Int] = [.resident: layout.residentBytes]
-        for layer in 0..<config.layerCount {
+        for layer in config.expertLayers {
             sizes[.expertLayer(layer)] = layout.expertLayerFileBytes
         }
         if visionBytes > 0 { sizes[.vision] = visionBytes }
+        if let engram = config.engramLayout { sizes[.engram] = engram.byteCount }
         self.destinationSizes = sizes
     }
 

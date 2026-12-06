@@ -163,7 +163,7 @@ kernel void gemma_router_topk(
     constant uint2      &dims           [[buffer(4)]],  // (expertCount, topK)
     uint lane [[thread_position_in_threadgroup]])
 {
-    if (lane != 0) { return; }
+    if (lane >= 32u) { return; }
     const uint expertCount = dims.x;
     // Clamped, not chosen: the accumulators below are fixed at `kMaxRouterTopK`, and a model
     // wanting more would have routed on the first eight and produced plausible wrong output
@@ -172,26 +172,18 @@ kernel void gemma_router_topk(
     // past its own arrays.
     const uint topK = min(dims.y, kMaxRouterTopK);
 
-    // Softmax over every expert, in float, before any selection happens.
+    // The selection on all 32 lanes (`simd_select_topk`, M-081), the rest on the first.
+    float chosen[kMaxRouterTopK];
+    uint  chosenIndices[kMaxRouterTopK];
+    simd_select_topk(logits, expertCount, topK, lane, chosen, chosenIndices);
+    if (lane != 0u) { return; }
+
+    // Softmax over every expert, in float, in index order as it always was.
     float peak = -INFINITY;
     for (uint e = 0; e < expertCount; ++e) { peak = max(peak, logits[e]); }
     float total = 0.0f;
     for (uint e = 0; e < expertCount; ++e) { total += exp(logits[e] - peak); }
-
-    float chosen[kMaxRouterTopK];
-    uint  chosenIndices[kMaxRouterTopK];
-    for (uint k = 0; k < topK; ++k) {
-        float best = -INFINITY;
-        uint bestIndex = 0;
-        for (uint e = 0; e < expertCount; ++e) {
-            bool taken = false;
-            for (uint j = 0; j < k; ++j) { taken = taken || (chosenIndices[j] == e); }
-            if (taken) { continue; }
-            if (logits[e] > best) { best = logits[e]; bestIndex = e; }
-        }
-        chosen[k] = exp(best - peak) / total;
-        chosenIndices[k] = bestIndex;
-    }
+    for (uint k = 0; k < topK; ++k) { chosen[k] = exp(chosen[k] - peak) / total; }
 
     // Renormalize the selected probabilities, then apply the per-expert scale.
     float selected = 0.0f;
@@ -456,7 +448,7 @@ kernel void transpose_activations(
 /// `fma` structure, same `simd_sum`, so the result is bit-identical to the per-token loop and
 /// the test asserts equality rather than a tolerance. That is also why the scale is not folded
 /// into the quantized value, which would save a register file but change the rounding.
-template <uint BITS>
+template <uint BITS, uint TB>
 [[kernel]] void mlx_affine_gemm_t(
     device const uint   *words   [[buffer(0)]],
     device const ushort *scales  [[buffer(1)]],
@@ -473,7 +465,6 @@ template <uint BITS>
 {
     const uint rows = dims.x, cols = dims.y, tokens = dims.z, groupSize = dims.w;
 
-    constexpr uint TB = kBatchTile;
     constexpr uint RB = kRowBlock;
     constexpr uint VEC = TB / 4u;
 
@@ -654,14 +645,30 @@ template <uint BITS>
     }
 }
 
+// The `_t4` forms carry four tokens rather than eight, for verification's batches of two to
+// four: the tile is computed whole whatever the token count, and these kernels are bound by
+// arithmetic, so half a tile of padding is close to half the time. Each token's arithmetic is
+// the same in both, so the results are too.
 template [[host_name("mlx_affine_gemm_4")]] kernel void
-mlx_affine_gemm_t<4>(
+mlx_affine_gemm_t<4, kBatchTile>(
     device const uint *, device const ushort *, device const ushort *,
     device const float *, device float *, constant uint4 &, constant uint &,
     device const float *, uint, uint, uint, uint);
 
 template [[host_name("mlx_affine_gemm_8")]] kernel void
-mlx_affine_gemm_t<8>(
+mlx_affine_gemm_t<8, kBatchTile>(
+    device const uint *, device const ushort *, device const ushort *,
+    device const float *, device float *, constant uint4 &, constant uint &,
+    device const float *, uint, uint, uint, uint);
+
+template [[host_name("mlx_affine_gemm_4_t4")]] kernel void
+mlx_affine_gemm_t<4, 4u>(
+    device const uint *, device const ushort *, device const ushort *,
+    device const float *, device float *, constant uint4 &, constant uint &,
+    device const float *, uint, uint, uint, uint);
+
+template [[host_name("mlx_affine_gemm_8_t4")]] kernel void
+mlx_affine_gemm_t<8, 4u>(
     device const uint *, device const ushort *, device const ushort *,
     device const float *, device float *, constant uint4 &, constant uint &,
     device const float *, uint, uint, uint, uint);
@@ -967,8 +974,10 @@ kernel void rope_apply_batched(
 {
     const uint heads = dims.x, headDim = dims.y, pairs = dims.z, stride = dims.w;
     const uint index = gid.x, token = gid.y;
+    // The rotating pairs: `headDim / 2` for a whole-head rotary, fewer for a partial one,
+    // paired `i` with `i + pairs` (D-030).
     // `half` is a reserved type in Metal: this variable cannot carry that name.
-    const uint halfDim = headDim / 2u;
+    const uint halfDim = pairs;
     if (index >= heads * halfDim) { return; }
 
     const uint head = index / halfDim;
@@ -980,7 +989,6 @@ kernel void rope_apply_batched(
     const float b = v[i + halfDim];
     v[i] = a * c - b * s;
     v[i + halfDim] = b * c + a * s;
-    (void)pairs;
 }
 
 /// Gemma's router top-k for a whole chunk, one threadgroup a token.
@@ -999,30 +1007,21 @@ kernel void gemma_router_topk_batch(
     uint token [[threadgroup_position_in_grid]],
     uint lane  [[thread_position_in_threadgroup]])
 {
-    if (lane != 0 || token >= dims.z) { return; }
+    if (lane >= 32u || token >= dims.z) { return; }
     const uint expertCount = dims.x;
     const uint topK = min(dims.y, kMaxRouterTopK);
     device const float *row = logits + (ulong)token * expertCount;
+
+    float chosen[kMaxRouterTopK];
+    uint  chosenIndices[kMaxRouterTopK];
+    simd_select_topk(row, expertCount, topK, lane, chosen, chosenIndices);
+    if (lane != 0u) { return; }
 
     float peak = -INFINITY;
     for (uint e = 0; e < expertCount; ++e) { peak = max(peak, row[e]); }
     float total = 0.0f;
     for (uint e = 0; e < expertCount; ++e) { total += exp(row[e] - peak); }
-
-    float chosen[kMaxRouterTopK];
-    uint  chosenIndices[kMaxRouterTopK];
-    for (uint k = 0; k < topK; ++k) {
-        float best = -INFINITY;
-        uint bestIndex = 0;
-        for (uint e = 0; e < expertCount; ++e) {
-            bool taken = false;
-            for (uint j = 0; j < k; ++j) { taken = taken || (chosenIndices[j] == e); }
-            if (taken) { continue; }
-            if (row[e] > best) { best = row[e]; bestIndex = e; }
-        }
-        chosen[k] = exp(best - peak) / total;
-        chosenIndices[k] = bestIndex;
-    }
+    for (uint k = 0; k < topK; ++k) { chosen[k] = exp(chosen[k] - peak) / total; }
 
     float selected = 0.0f;
     for (uint k = 0; k < topK; ++k) { selected += chosen[k]; }

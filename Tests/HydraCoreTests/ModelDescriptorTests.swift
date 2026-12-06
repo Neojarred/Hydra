@@ -14,6 +14,9 @@ struct ModelDescriptorTests {
     static let allModels: [any ModelDescriptor] = [
         GptOssConfig.b20, GptOssConfig.b120, Gemma4Config.a4b,
         GptOssConfig.tiny, Gemma4Config.tiny,
+        // Hy-MT3 and not Qwen: Qwen's linear-attention layers are neither full nor sliding,
+        // and the structure check below predates them.
+        Qwen35MoeConfig.hyMT3Q6, Qwen35MoeConfig.hyTiny,
     ]
 
     @Test("Every model reports a coherent structure", arguments: allModels.indices)
@@ -58,7 +61,7 @@ struct ModelDescriptorTests {
         #expect(blob.strideBytes >= blob.payloadBytes)
         #expect(blob.strideBytes % ExpertBlobLayout.pageAlignment == 0)
         #expect(model.expertSlotBytes == blob.strideBytes)
-        #expect(model.expertPoolBytes == model.layerCount * model.expertCount * blob.sourceBytes)
+        #expect(model.expertPoolBytes == model.expertLayerCount * model.expertCount * blob.sourceBytes)
     }
 
     /// The two architectures answer this differently on purpose, and both answers must survive
@@ -92,7 +95,10 @@ struct ModelDescriptorTests {
     func architectureIsExplicit() {
         #expect(GptOssConfig.b20.architecture == .gptOss)
         #expect(Gemma4Config.a4b.architecture == .gemma4)
-        #expect(ModelArchitecture.allCases.count == 3)
+        #expect(Qwen35MoeConfig.a3bQ4.architecture == .qwen35Moe)
+        #expect(Qwen35MoeConfig.hyMT3Q6.architecture == .hyMT3)
+        #expect(Qwen35MoeConfig.qwen4A3BQ4.architecture == .qwen4)
+        #expect(ModelArchitecture.allCases.count == 5)
     }
 
     /// Uniform in GPT-OSS, deliberately not in Gemma. A consumer that read the geometry once
