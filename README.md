@@ -13,6 +13,7 @@ fit.
 
 | Model | On disk | Resident | Share | Decode |
 |---|---:|---:|---:|---:|
+| Qwen 4 35B-A3B (Q4) | 33.0 GiB | 1.5 GiB | 5 % | 10 to 14 tok/s |
 | Qwen 3.6 35B-A3B (Q4) | 18.2 GiB | **0.87 GiB** | **5 %** | 8 to 14 tok/s |
 | Qwen 3.6 35B-A3B (Q8) | 34.3 GiB | 1.34 GiB | 4 % | ~5 tok/s |
 | Hy-MT3 30B-A3B (Q6), translator | 22.8 GiB | 1.28 GiB | 6 % | ~4 tok/s |
@@ -112,7 +113,8 @@ Models are not bundled. Hydra downloads them from Hugging Face and converts them
 layout on the fly, never holding more than 51 MiB in memory while doing so. Start an install
 from the sidebar.
 
-Currently available: **Qwen 3.6 35B-A3B** in the 4-bit and 8-bit MLX quantizations,
+Currently available: **Qwen 4 35B-A3B** in the 4-bit MLX build, with its own prediction
+layer, **Qwen 3.6 35B-A3B** in the 4-bit and 8-bit MLX quantizations,
 **Gemma 4 26B-A4B** in Google's BF16 release and in the 4-bit MLX quantization, **GPT-OSS
 20B and 120B** in OpenAI's published MXFP4, and **Hy-MT3 30B-A3B**, a translator, in a 6-bit
 MLX build. DeepSeek is planned.
@@ -151,6 +153,33 @@ the win in place.
 
 The one thing the recurrence gives up is that it cannot be rewound to an arbitrary point, so
 Hydra checkpoints the state at each turn boundary and a follow-up question resumes from there.
+
+### Qwen 4
+
+**Qwen 4 guesses ahead, and the guesses are checked, not trusted.** It ships a multi-token
+prediction layer: one extra layer that reads the model's state and guesses the next few tokens.
+Hydra runs the guesses through the full model in one batched pass and keeps every token the
+model itself would have drawn, so the output is the same as without guessing, only sooner. On
+this machine that is about 10 % faster: 10.7 tok/s against 9.7 on the same prompt, more on
+predictable text such as a translation. Published figures for this kind of guessing are closer
+to twice as fast; the difference is that here a check costs about 40 ms a token, because each guessed token chooses
+experts that have to be copied in, where a machine that holds the whole model pays almost nothing
+(`docs/02-MEASUREMENTS.md`, M-080 to M-083).
+
+The Hugging Face build Hydra installs from leaves the prediction layer out, so Hydra fetches
+those 76 tensors, 0.5 GiB, from a second published conversion and installs them beside the model.
+The rest of that repository is a duplicate of the model and is not downloaded.
+
+It is otherwise Qwen 3.6's architecture with three additions, all run on the same blocks: four
+parallel residual streams mixed at every layer instead of one, an "engram" of about 20 billion
+parameters, sixteen hash tables looked up by the last few tokens, which stays on disk (10.7 GiB)
+and is read a few rows a token, and an indexer that lets the attention layers read only the 2048
+most relevant past positions in a long conversation. Its dense weights are 8-bit, which is why
+it holds more memory than Qwen 3.6 at the same expert width.
+
+Qwen 4 keeps **32 experts a layer** in its cache by default, against Qwen 3.6's eight. A check
+reuses whatever the cache holds and copies only the rest, so a larger cache is about 7 % faster
+up to 32 and no faster beyond it (M-083).
 
 ### Images
 

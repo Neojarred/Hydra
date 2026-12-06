@@ -847,7 +847,7 @@ do {
                   --save FILE records the provider's answer, for replay
                   needs TAVILY_API_KEY in the environment
 
-            [model] is 20b, 120b, gemma, gemma-q4, qwen-q4, qwen-q8 or hy-mt3. `install` and
+            [model] is 20b, 120b, gemma, gemma-q4, qwen4, qwen-q4, qwen-q8 or hy-mt3. `install` and
             `chat` accept all of them; the
             measurement commands above them are written against GPT-OSS's tensors and
             take 20b or 120b only.
